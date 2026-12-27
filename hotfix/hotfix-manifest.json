@@ -47,6 +47,36 @@
       "is_gallery": true,
       "name": "Bunkr"
     },
+    "buzzheavier": {
+      "domains": [
+        "buzzheavier.com",
+        "bzzhr.co",
+        "fuckingfast.net"
+      ],
+      "engine": "cloud_host",
+      "folder": "BuzzHeavier",
+      "is_gallery": false,
+      "name": "BuzzHeavier"
+    },
+    "catbox": {
+      "domains": [
+        "files.catbox.moe",
+        "litter.catbox.moe"
+      ],
+      "engine": "cloud_host",
+      "folder": "Catbox",
+      "is_gallery": false,
+      "name": "Catbox"
+    },
+    "cloud_mail_ru": {
+      "domains": [
+        "cloud.mail.ru"
+      ],
+      "engine": "cloud_host",
+      "folder": "CloudMailRu",
+      "is_gallery": true,
+      "name": "Mail.ru Cloud"
+    },
     "coomer": {
       "domains": [
         "coomer.su",
@@ -80,6 +110,16 @@
       "is_gallery": false,
       "name": "Dailymotion"
     },
+    "dropbox": {
+      "domains": [
+        "dropbox.com",
+        "dl.dropboxusercontent.com"
+      ],
+      "engine": "cloud_host",
+      "folder": "Dropbox",
+      "is_gallery": false,
+      "name": "Dropbox"
+    },
     "ehentai": {
       "domains": [
         "e-hentai.org",
@@ -108,6 +148,15 @@
       "folder": "Flickr",
       "is_gallery": true,
       "name": "Flickr"
+    },
+    "gdrive": {
+      "domains": [
+        "drive.google.com"
+      ],
+      "engine": "cloud_host",
+      "folder": "GoogleDrive",
+      "is_gallery": false,
+      "name": "Google Drive"
     },
     "gofile": {
       "domains": [
@@ -176,6 +225,24 @@
       "folder": "Kemono",
       "is_gallery": true,
       "name": "Kemono"
+    },
+    "krakenfiles": {
+      "domains": [
+        "krakenfiles.com"
+      ],
+      "engine": "cloud_host",
+      "folder": "KrakenFiles",
+      "is_gallery": false,
+      "name": "KrakenFiles"
+    },
+    "mediafire": {
+      "domains": [
+        "mediafire.com"
+      ],
+      "engine": "cloud_host",
+      "folder": "MediaFire",
+      "is_gallery": true,
+      "name": "MediaFire"
     },
     "mega": {
       "domains": [
@@ -303,6 +370,15 @@
       "is_gallery": false,
       "name": "Vimeo"
     },
+    "workupload": {
+      "domains": [
+        "workupload.com"
+      ],
+      "engine": "cloud_host",
+      "folder": "Workupload",
+      "is_gallery": false,
+      "name": "Workupload"
+    },
     "xhamster": {
       "domains": [
         "xhamster.com",
@@ -325,6 +401,18 @@
       "is_gallery": false,
       "name": "XVideos"
     },
+    "yandex_disk": {
+      "domains": [
+        "disk.yandex.ru",
+        "disk.yandex.com",
+        "disk.yandex.com.tr",
+        "yadi.sk"
+      ],
+      "engine": "cloud_host",
+      "folder": "YandexDisk",
+      "is_gallery": true,
+      "name": "Yandex Disk"
+    },
     "youtube": {
       "domains": [
         "youtube.com",
@@ -338,23 +426,23 @@
   },
   "bundles": {
     "gdl_plugins": {
-      "file_count": 3,
+      "file_count": 4,
       "min_app_version": "2.0.0",
-      "sha256": "8d5eee225ae3493c10592fa7784b47d2afa7955a7f3b5cc162a99fa9d11cb5c7",
-      "url": "https://sayrias.github.io/suylios-downloader/hotfix/bundles/gdl_plugins-2026112108.zip",
-      "version": "2026112108"
+      "sha256": "eaafb975d9cb9b7f03c395293ce3d0b2e15221caa814469fb4f36c9d036af1f0",
+      "url": "https://sayrias.github.io/suylios-downloader/hotfix/bundles/gdl_plugins-2026122710.zip",
+      "version": "2026122710"
     },
     "supported_sites_delta": {
       "sha256": "9ba8d1191442fc1361794fba0b986f7764649c291a1cb6a015fc5b92e7e0e690",
       "url": "https://sayrias.github.io/suylios-downloader/hotfix/supported_sites.delta.json",
-      "version": "2026112108"
+      "version": "2026122710"
     },
     "yt_dlp_plugins": {
       "file_count": 1,
       "min_app_version": "2.0.0",
       "sha256": "76c211f50389339aaa625604025bb889b0d6a50d4845fb50d190f3aef78348c5",
-      "url": "https://sayrias.github.io/suylios-downloader/hotfix/bundles/yt_dlp_plugins-2026112108.zip",
-      "version": "2026112108"
+      "url": "https://sayrias.github.io/suylios-downloader/hotfix/bundles/yt_dlp_plugins-2026122710.zip",
+      "version": "2026122710"
     }
   },
   "global_network": {
@@ -376,9 +464,9 @@
     ],
     "wreq_impersonation": "chrome131"
   },
-  "manifest_seq": 2026112108,
+  "manifest_seq": 2026122710,
   "min_app_version": "2.0.0",
-  "published_at": "2026-11-21T08:10:42Z",
+  "published_at": "2026-12-27T10:16:15Z",
   "pypi_pins": {
     "async-mega-py": {
       "blocked_versions": [],
