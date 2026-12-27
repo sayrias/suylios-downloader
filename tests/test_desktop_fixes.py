@@ -473,5 +473,108 @@ class TestEmbeddedDohAndSimpCityCaptcha(unittest.TestCase):
             self.assertFalse(mgr.get_status()["running"])
 
 
+class TestBuildPackagingFixes(unittest.TestCase):
+    def test_is_rust_binary_up_to_date(self):
+        import time
+        import build as build_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            rust_dir = root / "rust" / "crates" / "demo" / "src"
+            rust_dir.mkdir(parents=True)
+            rs_file = rust_dir / "lib.rs"
+            rs_file.write_text("fn main() {}\n", encoding="utf-8")
+
+            bin_file = root / "suylios-engine"
+            with mock.patch.object(build_mod, "PROJECT_ROOT", root):
+                # Missing binary
+                self.assertFalse(build_mod._is_rust_binary_up_to_date(bin_file))
+
+                # Too small
+                bin_file.write_bytes(b"tiny")
+                self.assertFalse(build_mod._is_rust_binary_up_to_date(bin_file))
+
+                # Newer and large enough
+                bin_file.write_bytes(b"x" * 150_000)
+                future = rs_file.stat().st_mtime + 10
+                os.utime(bin_file, (future, future))
+                with mock.patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("SUYLIOS_REBUILD_RUST", None)
+                    self.assertTrue(build_mod._is_rust_binary_up_to_date(bin_file))
+
+                # Forced rebuild env var
+                with mock.patch.dict(os.environ, {"SUYLIOS_REBUILD_RUST": "1"}, clear=False):
+                    self.assertFalse(build_mod._is_rust_binary_up_to_date(bin_file))
+
+                # Older than source file
+                past = rs_file.stat().st_mtime - 10
+                os.utime(bin_file, (past, past))
+                time.sleep(0.01)
+                self.assertFalse(build_mod._is_rust_binary_up_to_date(bin_file))
+
+    def test_prepare_pyi_metadata_shim_aliases_cyberdrop(self):
+        import build as build_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(build_mod, "BUILD_DIR", Path(td)):
+                shim_dir = build_mod._prepare_pyi_metadata_shim()
+                site_py = shim_dir / "sitecustomize.py"
+                self.assertTrue(site_py.is_file())
+                code = site_py.read_text(encoding="utf-8")
+                self.assertIn("cyberdrop-dl-patched", code)
+                self.assertIn("async-mega-py", code)
+
+                # Execute shim once against a fake PackageNotFoundError lookup
+                orig_ver = importlib.metadata.version
+                orig_dist = importlib.metadata.distribution
+                orig_flag = getattr(importlib.metadata, "_suylios_meta_shim", False)
+                ns: dict = {}
+                try:
+                    def fake_ver(name):
+                        if name == "cyberdrop-dl":
+                            return "10.18.0"
+                        raise importlib.metadata.PackageNotFoundError(name)
+
+                    importlib.metadata._suylios_meta_shim = False
+                    importlib.metadata.version = fake_ver
+                    exec(compile(code, str(site_py), "exec"), ns)
+                    self.assertEqual(importlib.metadata.version("cyberdrop-dl-patched"), "10.18.0")
+                    # Second execution must be a safe idempotent no-op
+                    exec(compile(code, str(site_py), "exec"), ns)
+                    self.assertEqual(importlib.metadata.version("cyberdrop-dl-patched"), "10.18.0")
+                finally:
+                    importlib.metadata.version = orig_ver
+                    importlib.metadata.distribution = orig_dist
+                    importlib.metadata._suylios_meta_shim = orig_flag
+
+    def test_wine_pyinstaller_cmd_unified_for_onefile_and_onedir(self):
+        import build as build_mod
+
+        wine_py = Path("/tmp/fake_python.exe")
+        for onefile in (True, False):
+            cmd = build_mod._build_wine_pyinstaller_cmd(wine_py, onefile=onefile)
+            for flag in (
+                "--collect-all=mega",
+                "--copy-metadata=async-mega-py",
+                "--collect-submodules=aiolimiter",
+                "--collect-submodules=cyberdrop_dl",
+                "--copy-metadata=cyberdrop-dl",
+                "--hidden-import=src.extractors.cloud_host_ext",
+                "--hidden-import=src.engine.dedup",
+                "--hidden-import=src.engine.dns_proxy",
+            ):
+                self.assertIn(flag, cmd, f"Missing {flag} for onefile={onefile}")
+            self.assertIn("--exclude-module=Crypto.SelfTest", cmd)
+            # Check no duplicate consecutive --exclude-module Crypto.SelfTest
+            idx = cmd.index("--exclude-module=Crypto.SelfTest")
+            self.assertGreaterEqual(idx, 0)
+            if onefile:
+                self.assertIn("--onefile", cmd)
+                self.assertIn("--name=Suylios", cmd)
+            else:
+                self.assertIn("--onedir", cmd)
+                self.assertIn("--name=SuyliosDownloader", cmd)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -72,6 +72,80 @@ def _setup_log() -> Path:
 _LOG_PATH = _setup_log()
 
 
+_HOTFIX_PREPARED = False
+_WINE_DEPS_VERIFIED = False
+
+
+def _is_rust_binary_up_to_date(target_bin: Path) -> bool:
+    """Hedef Rust ikilisi kaynaklardan yeniyse True döndür (SUYLIOS_REBUILD_RUST=1 ile zorla)."""
+    if os.environ.get("SUYLIOS_REBUILD_RUST") == "1":
+        return False
+    if not target_bin.is_file() or target_bin.stat().st_size <= 100_000:
+        return False
+    bin_mtime = target_bin.stat().st_mtime
+    rust_root = PROJECT_ROOT / "rust"
+    if not rust_root.is_dir():
+        return True
+    for root, dirs, files in os.walk(rust_root):
+        dirs[:] = [d for d in dirs if d not in ("target", ".git")]
+        for fname in files:
+            if fname.endswith(".rs") or fname in ("Cargo.toml", "Cargo.lock"):
+                try:
+                    if (Path(root) / fname).stat().st_mtime > bin_mtime:
+                        return False
+                except OSError:
+                    return False
+    return True
+
+
+def _prepare_pyi_metadata_shim() -> Path:
+    """PyInstaller alt süreçlerinin cyberdrop-dl / async-mega-py metadata uyuşmazlığını çözen shim."""
+    shim_dir = BUILD_DIR / "_pyi_shim"
+    shim_dir.mkdir(parents=True, exist_ok=True)
+    shim_code = '''import importlib.metadata as _im
+
+if not getattr(_im, "_suylios_meta_shim", False):
+    _orig_version = _im.version
+    _orig_distribution = _im.distribution
+    _ALIASES = {
+        "cyberdrop-dl-patched": ("cyberdrop-dl",),
+        "cyberdrop_dl_patched": ("cyberdrop-dl",),
+        "async-mega-py": ("async-mega.py",),
+        "async-mega.py": ("async-mega-py",),
+    }
+
+    def _compat_version(name):
+        try:
+            return _orig_version(name)
+        except _im.PackageNotFoundError:
+            for alt in _ALIASES.get(name.lower(), ()):
+                try:
+                    return _orig_version(alt)
+                except _im.PackageNotFoundError:
+                    pass
+            if name.lower() in _ALIASES:
+                return "0.0.0"
+            raise
+
+    def _compat_distribution(name):
+        try:
+            return _orig_distribution(name)
+        except _im.PackageNotFoundError:
+            for alt in _ALIASES.get(name.lower(), ()):
+                try:
+                    return _orig_distribution(alt)
+                except _im.PackageNotFoundError:
+                    pass
+            raise
+
+    _im.version = _compat_version
+    _im.distribution = _compat_distribution
+    _im._suylios_meta_shim = True
+'''
+    (shim_dir / "sitecustomize.py").write_text(shim_code, encoding="utf-8")
+    return shim_dir
+
+
 def _ensure_rust_and_hotfixes(target: str = "host") -> None:
     """Derleme oncesinde hotfix manifestini ve hedef OS icin Rust hibrit motorunu hazirla.
 
@@ -79,14 +153,16 @@ def _ensure_rust_and_hotfixes(target: str = "host") -> None:
     Linux üzerinde target="windows" seçilirse x86_64-pc-windows-gnu ile
     bin/suylios-engine.exe çapraz derlenir (x86_64-w64-mingw32-gcc gerekir).
     """
+    global _HOTFIX_PREPARED
     hotfix_script = PROJECT_ROOT / "hotfixes" / "tools" / "build_and_sign.py"
-    if hotfix_script.is_file():
+    if not _HOTFIX_PREPARED and hotfix_script.is_file():
         try:
             subprocess.run(
                 [sys.executable, str(hotfix_script), "--out", str(PROJECT_ROOT / "hotfixes" / "dist")],
                 cwd=str(PROJECT_ROOT),
                 check=False,
             )
+            _HOTFIX_PREPARED = True
         except Exception as e:
             print(f"[UYARI] Hotfix manifest hazirlama atlandi: {e}")
 
@@ -94,6 +170,11 @@ def _ensure_rust_and_hotfixes(target: str = "host") -> None:
     rust_manifest = PROJECT_ROOT / "rust" / "Cargo.toml"
     exe_name = "suylios-engine.exe" if want_windows else "suylios-engine"
     target_bin = BIN_DIR / exe_name
+
+    if _is_rust_binary_up_to_date(target_bin):
+        print(f"[RUST] Güncel, yeniden derleme atlandı: {target_bin}")
+        return
+
     cargo_bin = shutil.which("cargo") or str(Path.home() / ".cargo" / "bin" / ("cargo.exe" if IS_WINDOWS else "cargo"))
 
     if not (rust_manifest.is_file() and Path(cargo_bin).exists()):
@@ -107,6 +188,9 @@ def _ensure_rust_and_hotfixes(target: str = "host") -> None:
     cargo_home_bin = str(Path.home() / ".cargo" / "bin")
     if cargo_home_bin not in env.get("PATH", ""):
         env["PATH"] = f"{cargo_home_bin}{os.pathsep}{env.get('PATH', '')}"
+    if shutil.which("sccache"):
+        env.setdefault("RUSTC_WRAPPER", "sccache")
+        env.setdefault("CARGO_INCREMENTAL", "0")
 
     if want_windows and not IS_WINDOWS:
         # Linux -> Windows x64 çapraz derleme
@@ -236,6 +320,7 @@ EXCLUDES = [
     # NOT: distutils exclude edilmemeli - PyInstaller hook-distutils.py alias çakışması yapar!
     "unittest", "test", "tests", "pip",
     "setuptools", "pkg_resources", "_pytest",
+    "Crypto.SelfTest",
     # Kullanılmayan Python stdlib
     "tkinter", "turtle", "idlelib", "lib2to3",
     "xmlrpc", "ftplib", "imaplib", "poplib", "smtplib",
@@ -316,9 +401,16 @@ HIDDEN_IMPORTS_COMMON = [
     "Crypto.Util",
     "Crypto.Util.Counter",
     # Local extractors & modules
+    "requests",
+    "zstandard",
     "src.extractors.cloud_host_ext",
+    "src.extractors.mega_vault_patched",
     "src.engine.dedup",
     "src.engine.dns_proxy",
+    "src.engine.rust_bridge",
+    "src.engine.site_registry",
+    "src.engine.smart_updater",
+    "src.engine.ffmpeg_manager",
 ]
 
 
@@ -571,6 +663,7 @@ def _build_pyinstaller(name: str, onefile: bool, workpath: Path) -> bool:
         "--collect-data=yt_dlp",
         "--collect-submodules=cyberdrop_dl",
         "--collect-data=cyberdrop_dl",
+        "--copy-metadata=cyberdrop-dl",
         "--collect-all=curl_cffi",
         "--collect-all=mega",
         "--copy-metadata=async-mega-py",
@@ -624,7 +717,11 @@ def _build_pyinstaller(name: str, onefile: bool, workpath: Path) -> bool:
 
     cmd.append(str(main_script))
 
-    res = subprocess.run(cmd, cwd=str(PROJECT_ROOT))
+    shim_dir = _prepare_pyi_metadata_shim()
+    env = os.environ.copy()
+    existing_pp = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{shim_dir}{os.pathsep}{existing_pp}" if existing_pp else str(shim_dir)
+    res = subprocess.run(cmd, cwd=str(PROJECT_ROOT), env=env)
     return res.returncode == 0
 
 
@@ -654,20 +751,9 @@ def build_onedir() -> Path:
     return build_out
 
 
-def build_portable():
-    print("\n" + "="*60)
-    print("  1. Taşınabilir ZIP Paketi (Suylios-Portable.zip)")
-    print("="*60)
-    # Her zaman onedir derle - onefile binary'den zip yapmak sıkıştırma sağlamaz
-    # (PyInstaller onefile zaten kendi içinde sıkıştırdığından, ek zip etkisizdir)
-    build_out = BUILD_DIR / "SuyliosDownloader"
-    exe_name  = "SuyliosDownloader.exe" if IS_WINDOWS else "SuyliosDownloader"
-    if build_out.exists() and (build_out / exe_name).exists():
-        print("[*] Onedir önbelleği kullanılıyor (yeniden derleme atlandı).")
-    else:
-        print("[*] Portable için onedir derleniyor...")
-        build_out = build_onedir()
-
+def _package_portable_dir(build_out: Path, is_windows_target: bool):
+    """Hazır onedir klasöründen Suylios-Portable.zip üret (Linux veya Windows hedefi)."""
+    exe_name = "SuyliosDownloader.exe" if is_windows_target else "SuyliosDownloader"
     portable_dir = DIST_DIR / "Suylios-Portable"
     if portable_dir.exists():
         shutil.rmtree(portable_dir)
@@ -681,67 +767,107 @@ def build_portable():
             else:
                 shutil.copy2(item, dst)
 
-        # Kopyalanan _internal içinden de Qt temizliği yap
-        _strip_internal(portable_dir)
+        if not is_windows_target:
+            _strip_internal(portable_dir)
 
-        # Yürütülebilir adını düzenle
         old = portable_dir / exe_name
-        new = portable_dir / ("suylios.exe" if IS_WINDOWS else "suylios")
+        new = portable_dir / ("suylios.exe" if is_windows_target else "suylios")
         if old.exists() and not new.exists():
             os.rename(old, new)
-            if not IS_WINDOWS:
+            if not is_windows_target:
                 new.chmod(0o755)
 
-        # Dizin yapısı
         (portable_dir / "Downloads").mkdir(exist_ok=True)
         (portable_dir / "data").mkdir(exist_ok=True)
         (portable_dir / "portable.flag").write_text("Suylios Portable Mode", encoding="utf-8")
 
-        # Linux başlatıcı scripti
-        if not IS_WINDOWS:
+        if not is_windows_target:
             launcher = portable_dir / "baslat.sh"
             launcher.write_text(
                 '#!/usr/bin/env bash\n'
-                'SCRIPT_DIR="$(cd "$(dirname \"${BASH_SOURCE[0]}\")" && pwd)"\n'
+                'SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"\n'
                 'exec "$SCRIPT_DIR/suylios" "$@"\n',
                 encoding="utf-8"
             )
             launcher.chmod(0o755)
 
-        # ffmpeg ve Rust Hibrit Motoru (sadece hedef OS için gereken ikililer)
         portable_bin = portable_dir / "bin"
         portable_bin.mkdir(exist_ok=True)
-        target_bins = ("ffmpeg.exe", "suylios-engine.exe") if IS_WINDOWS else ("ffmpeg", "suylios-engine")
+        target_bins = ("ffmpeg.exe", "suylios-engine.exe") if is_windows_target else ("ffmpeg", "suylios-engine")
         for bname in target_bins:
             src = BIN_DIR / bname
             if src.exists():
                 dst_b = portable_bin / bname
                 shutil.copy2(src, dst_b)
-                if not IS_WINDOWS:
+                if not is_windows_target:
                     dst_b.chmod(0o755)
 
-        # ZIP oluştur
         zip_path = DIST_DIR / "Suylios-Portable.zip"
         if zip_path.exists():
             zip_path.unlink()
-        print("[*] ZIP sıkıştırılıyor... (bu işlem birkaç dakika sürebilir)")
-        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+        print("[*] ZIP sıkıştırılıyor (compresslevel=6)...")
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
             for root, _, files in os.walk(portable_dir):
                 for file in files:
                     fp = Path(root) / file
                     if not fp.exists() and fp.is_symlink():
-                        continue  # Skip dangling symlinks
+                        continue
                     arcname = Path("Suylios-Portable") / fp.relative_to(portable_dir)
                     zf.write(fp, arcname)
 
-        print(f"[TAMAM] Taşınabilir ZIP: {zip_path} ({_size_mb(zip_path)})")
-
+        label = "Windows" if is_windows_target else "Linux"
+        print(f"[TAMAM] {label} Taşınabilir ZIP: {zip_path} ({_size_mb(zip_path)})")
     except Exception as exc:
         print(f"[HATA] Portable ZIP oluşturulamadı: {exc}")
         raise
     finally:
-        # Her koşulda geçici klasörü temizle
         shutil.rmtree(portable_dir, ignore_errors=True)
+
+
+def build_portable_linux():
+    print("\n" + "="*60)
+    print("  1. Linux Taşınabilir ZIP Paketi (Suylios-Portable.zip)")
+    print("="*60)
+    build_out = BUILD_DIR / "SuyliosDownloader"
+    if build_out.exists() and (build_out / "SuyliosDownloader").exists():
+        print("[*] Linux onedir önbelleği kullanılıyor (yeniden derleme atlandı).")
+    else:
+        print("[*] Portable için Linux onedir derleniyor...")
+        build_out = build_onedir()
+    _package_portable_dir(build_out, is_windows_target=False)
+
+
+def build_portable_windows():
+    print("\n" + "="*60)
+    print("  1. Windows Taşınabilir ZIP Paketi (Suylios-Portable.zip)")
+    print("="*60)
+    if IS_WINDOWS:
+        build_out = build_onedir()
+        _package_portable_dir(build_out, is_windows_target=True)
+        return
+
+    wine_py = find_wine_python()
+    if not wine_py:
+        print("[UYARI] Wine Python bulunamadı; Linux Portable ZIP üretiliyor...")
+        build_portable_linux()
+        return
+
+    wine_out_dir = BUILD_DIR / "SuyliosDownloader"
+    if wine_out_dir.exists() and (wine_out_dir / "SuyliosDownloader.exe").exists():
+        print("[*] Windows onedir önbelleği kullanılıyor (yeniden derleme atlandı).")
+    else:
+        print("[*] Windows Portable için Wine onedir derleniyor...")
+        if not _build_wine_pyinstaller(wine_py, onefile=False):
+            print("[HATA] Windows Portable için Wine onedir derlemesi başarısız.")
+            sys.exit(1)
+    _package_portable_dir(wine_out_dir, is_windows_target=True)
+
+
+def build_portable():
+    if IS_WINDOWS or find_wine_python():
+        build_portable_windows()
+    else:
+        build_portable_linux()
 
 
 # ──────────────────────────────────────────────
@@ -868,137 +994,242 @@ def _build_setup_windows(build_out: Path):
             print(f"[TAMAM] Setup EXE: {out} ({_size_mb(out)})")
 
 
+def _to_wine_path(p: Path) -> str:
+    return "Z:" + str(p).replace("/", "\\")
+
+
+def _wine_env_with_shim(shim_dir: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    win_shim = _to_wine_path(shim_dir)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{win_shim};{existing}" if existing else win_shim
+    return env
+
+
+def _ensure_wine_deps(wine_py: Path) -> None:
+    """Wine Python içindeki tüm gerekli paketleri tek seferde kontrol edip eksikleri kur."""
+    global _WINE_DEPS_VERIFIED
+    if _WINE_DEPS_VERIFIED:
+        return
+
+    shim_dir = _prepare_pyi_metadata_shim()
+    env = _wine_env_with_shim(shim_dir)
+    checks = [
+        ("PyInstaller", "pyinstaller"),
+        ("webview", "pywebview"),
+        ("pythonnet", "pythonnet"),
+        ("yt_dlp", "yt-dlp"),
+        ("gallery_dl", "gallery-dl"),
+        ("cyberdrop_dl", "cyberdrop-dl"),
+        ("requests", "requests"),
+        ("curl_cffi", "curl_cffi"),
+        ("aiohttp", "aiohttp"),
+        ("aiofiles", "aiofiles"),
+        ("pystray", "pystray"),
+        ("PIL", "pillow"),
+        ("lxml", "lxml"),
+        ("bs4", "beautifulsoup4"),
+        ("mutagen", "mutagen"),
+        ("mega", "async-mega-py"),
+        ("aiolimiter", "aiolimiter"),
+        ("Crypto", "pycryptodome"),
+    ]
+    probe = (
+        "import importlib, json\n"
+        f"checks = {checks!r}\n"
+        "missing = []\n"
+        "for mod, pkg in checks:\n"
+        "    try:\n"
+        "        importlib.import_module(mod)\n"
+        "    except Exception:\n"
+        "        missing.append(pkg)\n"
+        "print('MISSING_PKGS:' + json.dumps(missing))\n"
+    )
+    res = subprocess.run(
+        ["wine", str(wine_py), "-c", probe],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        cwd=str(PROJECT_ROOT),
+    )
+    missing: list[str] = []
+    for line in (res.stdout or "").splitlines():
+        if line.startswith("MISSING_PKGS:"):
+            try:
+                import json
+                missing = json.loads(line.split("MISSING_PKGS:", 1)[1].strip())
+            except Exception:
+                pass
+    if missing:
+        print(f"[INFO] Wine Python eksik paketleri yükleniyor: {', '.join(missing)}")
+        subprocess.run(
+            ["wine", str(wine_py), "-m", "pip", "install", "--quiet", *missing],
+            cwd=str(PROJECT_ROOT),
+            env=env,
+        )
+    else:
+        print("[INFO] Wine Python bağımlılıkları tam (kurulum atlandı).")
+    _WINE_DEPS_VERIFIED = True
+
+
+def _build_wine_pyinstaller_cmd(wine_py: Path, onefile: bool) -> list[str]:
+    """Windows onefile ve onedir için birleştirilmiş, eksiksiz Wine PyInstaller komutu."""
+    wine_src_ui = "..\\src\\ui"
+    wine_main   = "src\\main.py"
+    wine_icon   = "..\\src\\ui\\icon.ico"
+    wine_json   = "..\\hotfixes\\SUPPORTED_SITES.json"
+
+    name = "Suylios" if onefile else "SuyliosDownloader"
+    distpath = "dist" if onefile else "build"
+    workpath = "build\\temp_wine_onefile" if onefile else "build\\temp_wine_setup"
+
+    cmd = [
+        "wine", str(wine_py), "-m", "PyInstaller",
+        "--noconfirm",
+        "--onefile" if onefile else "--onedir",
+        "--windowed",
+        f"--name={name}",
+        f"--icon={wine_icon}",
+        f"--add-data={wine_src_ui};ui",
+    ]
+    if (PROJECT_ROOT / "hotfixes" / "SUPPORTED_SITES.json").exists():
+        cmd += [f"--add-data={wine_json};."]
+    if (PROJECT_ROOT / "hotfixes").is_dir():
+        cmd += ["--add-data=..\\hotfixes;hotfixes"]
+    if (SRC_DIR / "extractors" / "gdl_plugins").is_dir():
+        cmd += ["--add-data=..\\src\\extractors\\gdl_plugins;src/extractors/gdl_plugins"]
+
+    if onefile:
+        if (BIN_DIR / "suylios-engine.exe").is_file():
+            cmd += ["--add-binary=..\\bin\\suylios-engine.exe;bin"]
+        if (BIN_DIR / "ffmpeg.exe").is_file():
+            cmd += ["--add-binary=..\\bin\\ffmpeg.exe;bin"]
+
+    cmd += [
+        "--collect-submodules=gallery_dl",
+        "--collect-data=gallery_dl",
+        "--collect-submodules=yt_dlp",
+        "--collect-data=yt_dlp",
+        "--collect-submodules=cyberdrop_dl",
+        "--collect-data=cyberdrop_dl",
+        "--copy-metadata=cyberdrop-dl",
+        "--collect-all=webview",
+        "--collect-all=pythonnet",
+        "--collect-all=curl_cffi",
+        "--collect-all=mega",
+        "--copy-metadata=async-mega-py",
+        "--collect-submodules=aiolimiter",
+        "--collect-all=Crypto",
+    ]
+
+    for hi in HIDDEN_IMPORTS_COMMON + HIDDEN_IMPORTS_WIN:
+        cmd += [f"--hidden-import={hi}"]
+
+    win_excludes = list(EXCLUDES) + [
+        "PyQt6",
+        "PyQt6.QtWebEngineWidgets",
+        "PyQt6.QtWebEngineCore",
+        "PyQt6.QtQuick",
+        "PyQt6.QtQml",
+        "PySide6",
+    ]
+    seen_exc: set[str] = set()
+    for exc in win_excludes:
+        if exc not in seen_exc:
+            seen_exc.add(exc)
+            cmd += [f"--exclude-module={exc}"]
+
+    cmd += [
+        f"--distpath={distpath}",
+        f"--workpath={workpath}",
+        "--specpath=build",
+        wine_main,
+    ]
+    return cmd
+
+
+def _build_wine_pyinstaller(wine_py: Path, onefile: bool) -> bool:
+    """Wine PyInstaller ile Windows onedir veya onefile çıktısı üret."""
+    _ensure_rust_and_hotfixes(target="windows")
+    _ensure_wine_deps(wine_py)
+    shim_dir = _prepare_pyi_metadata_shim()
+    env = _wine_env_with_shim(shim_dir)
+
+    if onefile:
+        DIST_DIR.mkdir(parents=True, exist_ok=True)
+        (BUILD_DIR / "temp_wine_onefile").mkdir(parents=True, exist_ok=True)
+    else:
+        shutil.rmtree(BUILD_DIR / "SuyliosDownloader", ignore_errors=True)
+        (BUILD_DIR / "temp_wine_setup").mkdir(parents=True, exist_ok=True)
+
+    cmd = _build_wine_pyinstaller_cmd(wine_py, onefile=onefile)
+    res = subprocess.run(cmd, cwd=str(PROJECT_ROOT), env=env)
+
+    # Wine exit code is unreliable – verify the actual output artifact
+    if onefile:
+        out_exe = DIST_DIR / "Suylios.exe"
+        ok = out_exe.is_file() and out_exe.stat().st_size > 1_000_000
+        if ok:
+            print(f"[TAMAM] Windows EXE: {out_exe} ({_size_mb(out_exe)})")
+        else:
+            print(f"[HATA] Wine onefile derleme başarısız (exit={res.returncode}). {out_exe} bulunamadı.")
+        return ok
+
+    wine_out_dir = BUILD_DIR / "SuyliosDownloader"
+    ok = (wine_out_dir / "SuyliosDownloader.exe").is_file()
+    if ok:
+        print(f"[OK] Wine onedir derleme tamamlandı: {wine_out_dir}")
+    else:
+        print(f"[HATA] Wine onedir derleme başarısız (exit={res.returncode}). {wine_out_dir} bulunamadı.")
+    return ok
+
+
+def build_win_onefile():
+    if IS_WINDOWS:
+        build_onefile()
+        return
+
+    print("\n" + "="*60)
+    print("  3. Windows Tek Dosya EXE (dist/Suylios.exe)")
+    print("="*60)
+    wine_py = find_wine_python()
+    if not wine_py:
+        print("[HATA] Wine Python bulunamadı; Suylios.exe derlenemedi.")
+        sys.exit(1)
+    if not _build_wine_pyinstaller(wine_py, onefile=True):
+        sys.exit(1)
+
+
 def build_setup():
     print("\n" + "="*60)
     print("  2. Kurulum Sihirbazı (Suylios-Setup.exe)")
     print("="*60)
 
     if IS_LINUX:
-        # Linux: Wine ile Windows onedir oluştur + Inno ile paketle
         wine_py = find_wine_python()
         if wine_py:
             print(f"[INFO] Wine Python bulundu: {wine_py}")
-            print("[*] Wine ile Windows onedir derleniyor...")
-
-            # Linux mutlak yolları Wine Z:\\ formatına çevir
-            def to_wine(p: Path) -> str:
-                return "Z:" + str(p).replace("/", "\\")
-
-            # Wine argümanlarında karakter bozulmasını önlemek için göreceli yollar
-            # PyInstaller spec dosyasını 'build' içine koyduğu için add-data yolları 'build' klasörüne göre (..\) olmalı
-            wine_src_ui  = "..\\src\\ui"
-            wine_main    = "src\\main.py"
-            wine_dist    = "build"
-            wine_work    = "build\\temp_wine_setup"
-            wine_spec    = "build"
-            _ensure_rust_and_hotfixes(target="windows")
-
-            # Wine Python içinde kritik bağımlılıklar kurulu değilse otomatik kur
-            _wine_deps = [
-                ("curl_cffi", "curl_cffi"),
-                ("mega", "async-mega-py"),
-                ("aiolimiter", "aiolimiter"),
-                ("Crypto", "pycryptodome"),
-            ]
-            for mod_name, pip_name in _wine_deps:
-                chk_mod = subprocess.run(
-                    ["wine", str(wine_py), "-c", f"import {mod_name}"],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                )
-                if chk_mod.returncode != 0:
-                    print(f"[INFO] Wine Python'a {pip_name} yükleniyor...")
-                    subprocess.run(
-                        ["wine", str(wine_py), "-m", "pip", "install", "--quiet", pip_name],
-                        cwd=str(PROJECT_ROOT),
-                    )
-
-            wine_icon    = "..\\src\\ui\\icon.ico"
-            wine_json    = "..\\hotfixes\\SUPPORTED_SITES.json"
-
-            # Remove old build/SuyliosDownloader to prevent Wine PermissionError
-            import shutil
-            shutil.rmtree(BUILD_DIR / "SuyliosDownloader", ignore_errors=True)
-
-            cmd = [
-                "wine", str(wine_py), "-m", "PyInstaller",
-                "--noconfirm", "--onedir", "--windowed",
-                "--name=SuyliosDownloader",
-                f"--icon={wine_icon}",
-                f"--add-data={wine_src_ui};ui",
-            ]
-            if (PROJECT_ROOT / "hotfixes" / "SUPPORTED_SITES.json").exists():
-                cmd += [f"--add-data={wine_json};."]
-            if (PROJECT_ROOT / "hotfixes").is_dir():
-                cmd += ["--add-data=..\\hotfixes;hotfixes"]
-            if (SRC_DIR / "extractors" / "gdl_plugins").is_dir():
-                cmd += ["--add-data=..\\src\\extractors\\gdl_plugins;src/extractors/gdl_plugins"]
-
-            cmd += [
-                "--collect-submodules=gallery_dl",
-                "--collect-data=gallery_dl",
-                "--collect-submodules=yt_dlp",
-                "--collect-data=yt_dlp",
-                "--collect-submodules=cyberdrop_dl",
-                "--collect-data=cyberdrop_dl",
-                "--collect-all=webview",
-                "--collect-all=pythonnet",
-                "--collect-all=curl_cffi",
-                "--collect-all=mega",
-                "--copy-metadata=async-mega-py",
-                "--collect-submodules=aiolimiter",
-                "--collect-all=Crypto",
-                "--hidden-import=aiolimiter",
-                "--hidden-import=yarl",
-                "--hidden-import=mega.vault",
-                "--hidden-import=mega.core",
-                "--hidden-import=mega.download",
-                "--hidden-import=src.extractors.cloud_host_ext",
-                "--hidden-import=src.engine.dedup",
-                "--hidden-import=src.engine.dns_proxy",
-                "--hidden-import=clr",
-                "--hidden-import=webview.platforms.winforms",
-                "--hidden-import=webview.platforms.edgechromium",
-                "--hidden-import=aiohttp",
-                "--hidden-import=aiofiles",
-                "--hidden-import=pystray",
-                "--hidden-import=PIL",
-                "--hidden-import=mutagen",
-                "--exclude-module=unittest",
-                "--exclude-module=test",
-                "--exclude-module=scipy",
-                "--exclude-module=numpy",
-                "--exclude-module=pandas",
-                "--exclude-module=tkinter",
-                "--exclude-module=PyQt6.QtWebEngineWidgets",
-                "--exclude-module=PyQt6.QtWebEngineCore",
-                f"--distpath={wine_dist}",
-                f"--workpath={wine_work}",
-                f"--specpath={wine_spec}",
-                wine_main,
-            ]
-
-            res = subprocess.run(cmd, cwd=str(PROJECT_ROOT))
-
-            # Wine exit code is unreliable – check the actual output folder instead
             wine_out_dir = BUILD_DIR / "SuyliosDownloader"
-            wine_ok = wine_out_dir.exists() and any(wine_out_dir.iterdir())
-
-            if wine_ok:
-                print(f"[OK] Wine derleme tamamlandı: {wine_out_dir}")
+            if wine_out_dir.exists() and (wine_out_dir / "SuyliosDownloader.exe").exists():
+                print("[*] Windows onedir önbelleği kullanılıyor (yeniden derleme atlandı).")
+                ok = True
+            else:
+                print("[*] Wine ile Windows onedir derleniyor...")
+                ok = _build_wine_pyinstaller(wine_py, onefile=False)
+            if ok:
                 _build_setup_windows(wine_out_dir)
             else:
-                print(f"[HATA] Wine derleme başarısız (exit={res.returncode}). "
-                      f"{wine_out_dir} bulunamadı.")
-                if res.returncode != 0:
-                    print("  İpucu: Wine Python'da gerekli kütüphaneler kurulu mu?")
-                    print("  wine C:\\Python313\\python.exe -m pip install pyinstaller pywebview yt-dlp gallery-dl")
+                print("  İpucu: Wine Python'da gerekli kütüphaneler kurulu mu?")
+                print("  wine C:\\Python313\\python.exe -m pip install pyinstaller pywebview yt-dlp gallery-dl")
+                sys.exit(1)
         else:
-            # Wine Python yok; mevcut Linux onedir'den Wine+Inno ile dene
             print("[UYARI] Wine Python bulunamadı. Mevcut Linux derlemesinden setup.exe oluşturuluyor...")
             build_out = build_onedir()
             _build_setup_windows(build_out)
     else:
-        # Windows: doğrudan derle + Inno Setup
         build_out = build_onedir()
         _build_setup_windows(build_out)
 
@@ -1219,6 +1450,7 @@ def clean_temp():
     shutil.rmtree(BUILD_DIR / "temp_onefile", ignore_errors=True)
     shutil.rmtree(BUILD_DIR / "temp_wine_setup", ignore_errors=True)
     shutil.rmtree(BUILD_DIR / "temp_wine_onefile", ignore_errors=True)
+    shutil.rmtree(BUILD_DIR / "_pyi_shim", ignore_errors=True)
     shutil.rmtree(BUILD_DIR / "AppDir", ignore_errors=True)
     shutil.rmtree(BUILD_DIR / "SuyliosDownloader", ignore_errors=True)
     shutil.rmtree(DIST_DIR / "setup-staging", ignore_errors=True)
@@ -1239,22 +1471,41 @@ def clean_temp():
 # ──────────────────────────────────────────────
 #  Main
 # ──────────────────────────────────────────────
+def build_release_all():
+    if IS_WINDOWS:
+        build_setup()
+        build_portable_windows()
+        build_onefile()
+        clean_temp()
+        return
+
+    build_appimage()
+    clean_temp()  # Linux build/SuyliosDownloader temizle ki Windows onedir ile çakışmasın
+    build_setup()
+    build_portable_windows()  # build_setup()'ın ürettiği Windows onedir önbelleğini paylaşır
+    build_win_onefile()
+    clean_temp()
+
+
 def main():
     arg = sys.argv[1].lower() if len(sys.argv) > 1 else "all"
-    if arg in ("1", "portable"):
+    if arg in ("1", "portable", "win-portable"):
         build_portable()
+        clean_temp()
+    elif arg == "linux-portable":
+        build_portable_linux()
         clean_temp()
     elif arg in ("2", "setup", "installer"):
         build_setup()
         clean_temp()
+    elif arg == "win-onefile":
+        build_win_onefile()
+        clean_temp()
     elif arg in ("3", "onefile", "appimage", "exe"):
         build_onefile()
         clean_temp()
-    elif arg in ("4", "all"):
-        build_portable()
-        build_setup()
-        build_onefile()
-        clean_temp()
+    elif arg in ("4", "all", "release-all"):
+        build_release_all()
     elif arg == "clean":
         clean_temp()
         shutil.rmtree(DIST_DIR, ignore_errors=True)
@@ -1264,7 +1515,7 @@ def main():
         if req_file.is_file():
             subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "-r", str(req_file)], check=False)
     else:
-        print("Kullanım: build.py [portable|appimage|setup|onefile|all|clean|deps]")
+        print("Kullanım: build.py [portable|win-portable|linux-portable|appimage|setup|onefile|win-onefile|release-all|all|clean|deps]")
 
 
 if __name__ == "__main__":

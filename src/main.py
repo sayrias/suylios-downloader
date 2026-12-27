@@ -49,7 +49,47 @@ if sys.platform.startswith("linux"):
 # Intercept -m for submodule execution (fixes gallery-dl/yt-dlp subprocesses)
 # ---------------------------------------------------------------------------
 if len(sys.argv) >= 3 and sys.argv[1] == "-m":
+    import importlib.metadata as _im
     import runpy
+
+    if not getattr(_im, "_suylios_meta_shim", False):
+        _orig_version = _im.version
+        _orig_distribution = _im.distribution
+        _meta_aliases = {
+            "cyberdrop-dl-patched": ("cyberdrop-dl",),
+            "cyberdrop_dl_patched": ("cyberdrop-dl",),
+            "async-mega-py": ("async-mega.py",),
+            "async-mega.py": ("async-mega-py",),
+        }
+
+        def _compat_version(name: str) -> str:
+            try:
+                return _orig_version(name)
+            except _im.PackageNotFoundError:
+                for alt in _meta_aliases.get(name.lower(), ()):
+                    try:
+                        return _orig_version(alt)
+                    except _im.PackageNotFoundError:
+                        pass
+                if name.lower() in _meta_aliases:
+                    return "0.0.0"
+                raise
+
+        def _compat_distribution(name: str):
+            try:
+                return _orig_distribution(name)
+            except _im.PackageNotFoundError:
+                for alt in _meta_aliases.get(name.lower(), ()):
+                    try:
+                        return _orig_distribution(alt)
+                    except _im.PackageNotFoundError:
+                        pass
+                raise
+
+        _im.version = _compat_version
+        _im.distribution = _compat_distribution
+        _im._suylios_meta_shim = True
+
     module_name = sys.argv[2]
     sys.argv = [sys.argv[0]] + sys.argv[3:]
     runpy.run_module(module_name, run_name="__main__", alter_sys=True)

@@ -184,6 +184,7 @@ class CyberdropDLExtractor(BaseExtractor):
                 errors="replace",
                 cwd=safe_cwd,
                 env=cdl_env,
+                creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
             _uid = kwargs.get("task_id") or getattr(self, "_uid", "cdl") or "cdl"
             _register_proc(_uid, process)

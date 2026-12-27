@@ -157,16 +157,39 @@ ensure_rust_and_hotfixes() {
 
     mkdir -p "$SCRIPT_DIR/bin"
 
+    if command -v sccache &>/dev/null; then
+        export RUSTC_WRAPPER="${RUSTC_WRAPPER:-sccache}"
+        export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
+    fi
+
+    _is_rust_up_to_date() {
+        local bin="$1"
+        [ "${SUYLIOS_REBUILD_RUST:-0}" = "1" ] && return 1
+        [ -f "$bin" ] || return 1
+        local sz
+        sz=$(stat -c%s "$bin" 2>/dev/null || echo 0)
+        [ "$sz" -gt 100000 ] || return 1
+        local newer
+        newer=$(find "$SCRIPT_DIR/rust" -path "$SCRIPT_DIR/rust/target" -prune -o -type f \( -name "*.rs" -o -name "Cargo.toml" -o -name "Cargo.lock" \) -newer "$bin" -print -quit 2>/dev/null)
+        [ -z "$newer" ]
+    }
+
     if [ "$target" = "linux" ] || [ "$target" = "both" ]; then
-        echo "[RUST] Linux motoru (suylios-engine) derleniyor..."
-        cargo build --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" --release -p suylios-engine && \
-            cp -f "$SCRIPT_DIR/rust/target/release/suylios-engine" "$SCRIPT_DIR/bin/suylios-engine" && \
-            chmod +x "$SCRIPT_DIR/bin/suylios-engine" && \
-            echo "[OK] Hazır: bin/suylios-engine"
+        if _is_rust_up_to_date "$SCRIPT_DIR/bin/suylios-engine"; then
+            echo "[RUST] Güncel, yeniden derleme atlandı: bin/suylios-engine"
+        else
+            echo "[RUST] Linux motoru (suylios-engine) derleniyor..."
+            cargo build --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" --release -p suylios-engine && \
+                cp -f "$SCRIPT_DIR/rust/target/release/suylios-engine" "$SCRIPT_DIR/bin/suylios-engine" && \
+                chmod +x "$SCRIPT_DIR/bin/suylios-engine" && \
+                echo "[OK] Hazır: bin/suylios-engine"
+        fi
     fi
 
     if [ "$target" = "windows" ] || [ "$target" = "both" ]; then
-        if command -v x86_64-w64-mingw32-gcc &>/dev/null; then
+        if _is_rust_up_to_date "$SCRIPT_DIR/bin/suylios-engine.exe"; then
+            echo "[RUST] Güncel, yeniden derleme atlandı: bin/suylios-engine.exe"
+        elif command -v x86_64-w64-mingw32-gcc &>/dev/null; then
             echo "[RUST] Windows motoru (suylios-engine.exe) çapraz derleniyor..."
             CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
                 cargo build --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" --release --target x86_64-pc-windows-gnu -p suylios-engine && \
@@ -178,87 +201,9 @@ ensure_rust_and_hotfixes() {
     fi
 }
 
-# ── Wine ile Windows EXE (tek dosya) ──────────────────────
+# ── Wine ile Windows EXE (tek dosya — build.py ile tek kaynak) ──────
 build_windows_wine_onefile() {
-    ensure_rust_and_hotfixes "windows" || true
-    WIN_PY=$(find_wine_python)
-    echo "[INFO] Wine PyInstaller başlatılıyor..."
-
-    # Linux mutlak yolları Wine Z:\ formatına çevir
-    WINE_SRC_UI="Z:$(echo "$SCRIPT_DIR/src/ui" | sed 's|/|\\\\|g')"
-    WINE_MAIN="Z:$(echo "$SCRIPT_DIR/src/main.py" | sed 's|/|\\\\|g')"
-    WINE_DIST="Z:$(echo "$SCRIPT_DIR/dist" | sed 's|/|\\\\|g')"
-    WINE_WORK="Z:$(echo "$SCRIPT_DIR/build/temp_wine_onefile" | sed 's|/|\\\\|g')"
-    WINE_SPEC="Z:$(echo "$SCRIPT_DIR/build" | sed 's|/|\\\\|g')"
-    WINE_ICON="Z:$(echo "$SCRIPT_DIR/src/ui/icon.ico" | sed 's|/|\\\\|g')"
-    WINE_HOTFIXES="Z:$(echo "$SCRIPT_DIR/hotfixes" | sed 's|/|\\\\|g')"
-    WINE_GDL_PLUGINS="Z:$(echo "$SCRIPT_DIR/src/extractors/gdl_plugins" | sed 's|/|\\\\|g')"
-    WINE_RUST_EXE="Z:$(echo "$SCRIPT_DIR/bin/suylios-engine.exe" | sed 's|/|\\\\|g')"
-    WINE_FFMPEG_EXE="Z:$(echo "$SCRIPT_DIR/bin/ffmpeg.exe" | sed 's|/|\\\\|g')"
-
-    # Wine Python'da gerekli paketleri kur (henüz kurulmadıysa)
-    echo "[INFO] Wine Python bağımlılıkları kontrol ediliyor..."
-    wine "$WIN_PY" -m pip install --quiet --upgrade \
-        pyinstaller pywebview yt-dlp gallery-dl requests curl_cffi \
-        aiohttp aiofiles cyberdrop-dl pystray pillow \
-        lxml beautifulsoup4 mutagen async-mega-py pycryptodome 2>/dev/null
-    echo "[INFO] Wine pip kurulumu tamamlandı."
-
-    mkdir -p "$SCRIPT_DIR/dist" "$SCRIPT_DIR/build/temp_wine_onefile" "$SCRIPT_DIR/build"
-
-    WINE_SITES_JSON="Z:$(echo "$SCRIPT_DIR/hotfixes/SUPPORTED_SITES.json" | sed 's|/|\\\\|g')"
-
-    EXTRA_WINE_ARGS=()
-    [ -d "$SCRIPT_DIR/hotfixes" ] && EXTRA_WINE_ARGS+=(--add-data "${WINE_HOTFIXES};hotfixes")
-    [ -d "$SCRIPT_DIR/src/extractors/gdl_plugins" ] && EXTRA_WINE_ARGS+=(--add-data "${WINE_GDL_PLUGINS};src/extractors/gdl_plugins")
-    [ -f "$SCRIPT_DIR/bin/suylios-engine.exe" ] && EXTRA_WINE_ARGS+=(--add-binary "${WINE_RUST_EXE};bin")
-    [ -f "$SCRIPT_DIR/bin/ffmpeg.exe" ] && EXTRA_WINE_ARGS+=(--add-binary "${WINE_FFMPEG_EXE};bin")
-
-    wine "$WIN_PY" -m PyInstaller \
-        --noconfirm --onefile --windowed \
-        --name "Suylios" \
-        --icon "$WINE_ICON" \
-        --add-data "${WINE_SRC_UI};ui" \
-        --add-data "${WINE_SITES_JSON};." \
-        "${EXTRA_WINE_ARGS[@]}" \
-        --collect-submodules gallery_dl \
-        --collect-data gallery_dl \
-        --collect-submodules yt_dlp \
-        --collect-data yt_dlp \
-        --collect-submodules cyberdrop_dl \
-        --collect-data cyberdrop_dl \
-        --collect-all webview \
-        --collect-all pythonnet \
-        --collect-all curl_cffi \
-        --hidden-import clr \
-        --hidden-import webview.platforms.winforms \
-        --hidden-import webview.platforms.edgechromium \
-        --hidden-import aiohttp \
-        --hidden-import aiofiles \
-        --hidden-import pystray \
-        --hidden-import PIL \
-        --hidden-import mutagen \
-        --exclude-module unittest \
-        --exclude-module test \
-        --exclude-module scipy \
-        --exclude-module numpy \
-        --exclude-module pandas \
-        --exclude-module tkinter \
-        --exclude-module PyQt6.QtWebEngineWidgets \
-        --exclude-module PyQt6.QtWebEngineCore \
-        --collect-submodules mega \
-        --collect-all Crypto \
-        --distpath "$WINE_DIST" \
-        --workpath "$WINE_WORK" \
-        --specpath "$WINE_SPEC" \
-        "$WINE_MAIN" 2>&1 | grep -v "^0.*fixme:" | grep -v "^0.*warn:"
-
-    # Wine exit code (PIPESTATUS[0]) is unreliable – check the actual EXE
-    if [ -f "$SCRIPT_DIR/dist/Suylios.exe" ]; then
-        echo "[OK] Windows EXE: dist/Suylios.exe ($(du -sh "$SCRIPT_DIR/dist/Suylios.exe" 2>/dev/null | cut -f1))"
-    else
-        echo "[HATA] Wine derleme başarısız – dist/Suylios.exe bulunamadı."
-    fi
+    $PY_CMD build.py win-onefile
 }
 
 # ── Menü ──────────────────────────────────────────────────
@@ -280,11 +225,11 @@ show_menu() {
     echo ""
     echo "========================================================="
     echo ""
-    echo "   1 - Linux Portable  → Suylios-Portable.zip"
+    echo "   1 - Windows Portable → Suylios-Portable.zip"
     echo "   2 - Linux AppImage  → Suylios-Linux.AppImage"
     echo "   3 - Windows EXE     → Wine ile Suylios.exe"
     echo "   4 - Windows Setup   → Wine + Inno Setup installer"
-    echo "   5 - Hepsini Derle   → 1+2+3+4 sırayla"
+    echo "   5 - Hepsini Derle   → 1+2+3+4 sırayla (önbellek paylaşımlı)"
     echo "   6 - Rust Motoru     → bin/suylios-engine (.exe)"
     echo "   0 - Çıkış"
     echo ""
@@ -294,7 +239,7 @@ show_menu() {
 
     case "$secim" in
         1)
-            echo "[INFO] Linux Portable ZIP derleniyor..."
+            echo "[INFO] Windows Portable ZIP derleniyor..."
             $PY_CMD build.py portable
             read -p "Tamamlandı! Enter'a basın..."
             show_menu
@@ -329,8 +274,6 @@ show_menu() {
                     INNO=$(find_inno)
                 fi
                 if [ -n "$INNO" ]; then
-                    # Önce Windows EXE derle (wine), sonra Inno ile paketle
-                    build_windows_wine_onefile
                     $PY_CMD build.py setup
                 else
                     echo "[HATA] Setup.exe üretilemedi: Inno Setup kurulamadı."
@@ -343,50 +286,17 @@ show_menu() {
         5)
             LOG_FILE="$SCRIPT_DIR/build/logs/build-$(date +%Y%m%d-%H%M%S).log"
             mkdir -p "$SCRIPT_DIR/build/logs"
-            echo "[INFO] Tüm paketler sırayla derleniyor..."
+            echo "[INFO] Tüm paketler tek oturumda derleniyor (önbellek paylaşımlı)..."
             echo "[INFO] Build logu: $LOG_FILE"
             echo ""
 
-            # 1) Linux AppImage (Suylios-Linux.AppImage)
-            echo "─── [1/4] Linux AppImage ───" | tee -a "$LOG_FILE"
-            $PY_CMD build.py appimage 2>&1 | tee -a "$LOG_FILE"
-
-            # 2) Linux Portable ZIP
-            echo "" | tee -a "$LOG_FILE"
-            echo "─── [2/4] Linux Portable ZIP ───" | tee -a "$LOG_FILE"
-            $PY_CMD build.py portable 2>&1 | tee -a "$LOG_FILE"
-
-            # 3) Windows EXE (varsa)
-            echo "" | tee -a "$LOG_FILE"
-            echo "─── [3/4] Windows EXE ───" | tee -a "$LOG_FILE"
-            if [ "$HOST_OS" = "Windows" ]; then
-                echo "[INFO] Windows native: EXE zaten mevcut." | tee -a "$LOG_FILE"
-            elif has_wine; then
-                WIN_PY=$(find_wine_python)
-                if [ -n "$WIN_PY" ]; then
-                    build_windows_wine_onefile 2>&1 | tee -a "$LOG_FILE"
-                else
-                    echo "[UYARI] Windows EXE atlandı: Wine Python yok." | tee -a "$LOG_FILE"
-                fi
-            else
-                echo "[UYARI] Windows EXE atlandı: Wine yok." | tee -a "$LOG_FILE"
-            fi
-
-            # 4) Windows Setup (varsa)
-            echo "" | tee -a "$LOG_FILE"
-            echo "─── [4/4] Windows Setup.exe ───" | tee -a "$LOG_FILE"
             INNO=$(find_inno)
             if [ -z "$INNO" ] && has_wine; then
                 echo "[INFO] Inno Setup yok, otomatik kuruluyor..." | tee -a "$LOG_FILE"
                 install_inno_wine 2>&1 | tee -a "$LOG_FILE"
-                INNO=$(find_inno)
             fi
-            if [ -n "$INNO" ]; then
-                $PY_CMD build.py setup 2>&1 | tee -a "$LOG_FILE"
-            else
-                echo "[UYARI] Setup.exe atlandı: Inno Setup kurulamadı." | tee -a "$LOG_FILE"
-                echo "  İndir: https://jrsoftware.org/isdl.php → wine innosetup-6.x.exe /VERYSILENT" | tee -a "$LOG_FILE"
-            fi
+
+            $PY_CMD build.py release-all 2>&1 | tee -a "$LOG_FILE"
 
             echo "" | tee -a "$LOG_FILE"
             echo "==========================================" | tee -a "$LOG_FILE"

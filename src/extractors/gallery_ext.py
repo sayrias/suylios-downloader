@@ -1304,8 +1304,10 @@ class GalleryDLExtractor(BaseExtractor):
 
             if _ddos_guard_hit and downloaded_count == 0 and rc != 0:
                 raise ExtractionError(
-                    "SimpCity DDoS-Guard korumasına takıldı (403 Forbidden). "
-                    "Tarayıcıda simpcity.cr sayfasını açıp güncel cookies.txt dosyasını yeniden dışa aktarın veya VPN kullanın."
+                    "SimpCity DDoS-Guard doğrulaması geçersiz (403 Forbidden): çerezlerinizin süresi dolmuş olabilir "
+                    "(__ddg5_/__ddg8_/__ddg9_/__ddg10_ birkaç saatte yenilenir). Tarayıcıda simpcity.cr sayfasını açıp "
+                    "cookies.txt dosyasını yeniden dışa aktarın; kalıcı çözüm için Programlar ve Siteler ayarında "
+                    "SimpCity 'Cookies Dosya Yolu' alanına dosya yerine tarayıcı adını (örn. brave, firefox, chrome) yazın."
                 )
 
         except ExtractionCancelled:

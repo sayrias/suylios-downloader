@@ -3,6 +3,7 @@ build/
 dist/
 target/
 rust/target/
+rust/.cargo/config.toml
 *.spec
 bin/suylios-engine
 bin/suylios-engine.exe
