@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,9 @@ _ACTIVE_PROCS: dict[str, list["subprocess.Popen"]] = {}   # uid -> list of procs
 _GDL_INFO_CACHE_LOCK = threading.Lock()
 _GDL_INFO_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
+_SIMPCITY_META_LOCK = threading.Lock()
+_SIMPCITY_LAST_META_TS = 0.0
+
 _PLUGINS_LOADED_LOCK = threading.Lock()
 _PLUGINS_LOADED = False
 
@@ -60,23 +64,36 @@ def _unregister_proc(uid: str, proc: "subprocess.Popen | None" = None) -> None:
                 _ACTIVE_PROCS.pop(uid, None)
 
 
+def _terminate_proc(proc: "subprocess.Popen", force: bool = False) -> None:
+    """Terminate (or kill) a subprocess and its entire POSIX process group."""
+    if os.name != "nt":
+        try:
+            pgid = os.getpgid(proc.pid)
+            sig = signal.SIGKILL if force else signal.SIGTERM
+            os.killpg(pgid, sig)
+            return
+        except Exception:
+            pass
+    try:
+        if force:
+            proc.kill()
+        else:
+            proc.terminate()
+    except Exception:
+        pass
+
+
 def kill_procs_for_task(uid: str) -> None:
     """Immediately kill all subprocesses for a specific task ID."""
     with _ACTIVE_PROCS_LOCK:
         procs = _ACTIVE_PROCS.pop(uid, [])
     for p in procs:
-        try:
-            p.terminate()
-        except Exception:
-            pass
+        _terminate_proc(p, force=False)
     for p in procs:
         try:
             p.wait(timeout=1.5)
         except Exception:
-            try:
-                p.kill()
-            except Exception:
-                pass
+            _terminate_proc(p, force=True)
 
 
 def kill_all_gallery_dl_procs() -> None:
@@ -85,19 +102,97 @@ def kill_all_gallery_dl_procs() -> None:
         procs = [p for plist in _ACTIVE_PROCS.values() for p in plist]
         _ACTIVE_PROCS.clear()
     for p in procs:
-        try:
-            p.terminate()
-        except Exception:
-            pass
+        _terminate_proc(p, force=False)
     # Give them a moment to exit, then force-kill
     for p in procs:
         try:
             p.wait(timeout=2)
         except Exception:
+            _terminate_proc(p, force=True)
+
+
+def _resolve_temp_base(dest: Path) -> Path:
+    """Resolve a staging temp directory on the same disk as downloads.
+
+    Avoids Linux RAM-backed ``/tmp`` tmpfs quota (``Errno 122``) and turns
+    watcher moves into O(1) same-filesystem atomic renames.
+    """
+    candidates: list[Path] = []
+    try:
+        from src.config import config as app_config
+        dl_root = Path(app_config.get_download_dir()).resolve()
+        try:
+            same_dev = os.stat(dest).st_dev == os.stat(dl_root).st_dev
+        except OSError:
+            same_dev = False
+        if same_dev:
+            candidates.append(dl_root / ".suylios_tmp")
+        else:
+            candidates.append(dest.parent / ".suylios_tmp")
+            candidates.append(dl_root / ".suylios_tmp")
+        candidates.append(Path(app_config.get_data_dir()) / "TempDownloads")
+    except Exception:
+        pass
+
+    if os.name == "nt":
+        _appdata_local = Path(
+            os.environ.get("LOCALAPPDATA", "") or str(Path.home() / "AppData" / "Local")
+        )
+        candidates.append(_appdata_local / "Programs" / "SuyliosDownloader" / "TempDownloads")
+    else:
+        candidates.append(Path(tempfile.gettempdir()) / "SuyliosDownloader" / "TempDownloads")
+
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
+        except OSError:
+            continue
+    fallback = Path(tempfile.gettempdir()) / "SuyliosDownloader" / "TempDownloads"
+    fallback.mkdir(parents=True, exist_ok=True)
+    return fallback
+
+
+def cleanup_stale_temp_dirs() -> int:
+    """Remove leftover task temp subdirectories not tracked by any active process."""
+    with _ACTIVE_PROCS_LOCK:
+        active_uids = set(_ACTIVE_PROCS.keys())
+
+    roots: list[Path] = []
+    try:
+        from src.config import config as app_config
+        roots.append(Path(app_config.get_download_dir()).resolve() / ".suylios_tmp")
+        roots.append(Path(app_config.get_data_dir()) / "TempDownloads")
+    except Exception:
+        pass
+    if os.name == "nt":
+        _appdata_local = Path(
+            os.environ.get("LOCALAPPDATA", "") or str(Path.home() / "AppData" / "Local")
+        )
+        roots.append(_appdata_local / "Programs" / "SuyliosDownloader" / "TempDownloads")
+    else:
+        roots.append(Path(tempfile.gettempdir()) / "SuyliosDownloader" / "TempDownloads")
+
+    removed = 0
+    seen: set[str] = set()
+    for root in roots:
+        key = str(root)
+        if key in seen or not root.is_dir():
+            continue
+        seen.add(key)
+        for child in list(root.iterdir()):
+            if child.name in active_uids:
+                continue
             try:
-                p.kill()
-            except Exception:
+                if child.is_dir():
+                    shutil.rmtree(str(child), ignore_errors=True)
+                    removed += 1
+                else:
+                    child.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
                 pass
+    return removed
 
 
 # Kill all subprocesses when the Python interpreter exits
@@ -239,7 +334,7 @@ class GalleryDLExtractor(BaseExtractor):
 
     def _configure_cookies_and_proxy(self, gdl_config, url: str) -> None:
         from src.config import config
-        proxy_val = getattr(self, "_app_proxy", "") or config.get("proxy", "")
+        proxy_val = getattr(self, "_app_proxy", "") or config.get_effective_proxy()
         if proxy_val:
             gdl_config.set(("extractor",), "proxy", proxy_val)
             gdl_config.set(("downloader",), "proxy", proxy_val)
@@ -374,11 +469,26 @@ class GalleryDLExtractor(BaseExtractor):
     # ------------------------------------------------------------------
 
     def extract_info(self, url: str) -> dict[str, Any]:
+        global _SIMPCITY_LAST_META_TS
         with _GDL_INFO_CACHE_LOCK:
             if url in _GDL_INFO_CACHE:
                 ts, cached_data = _GDL_INFO_CACHE[url]
                 if (time.time() - ts) < 600:
                     return cached_data
+
+        is_simpcity = "simpcity." in (url or "").lower()
+        if is_simpcity:
+            with _SIMPCITY_META_LOCK:
+                gap = time.monotonic() - _SIMPCITY_LAST_META_TS
+                if _SIMPCITY_LAST_META_TS > 0 and gap < 1.2:
+                    time.sleep(1.2 - gap)
+                try:
+                    return self._extract_info_impl(url)
+                finally:
+                    _SIMPCITY_LAST_META_TS = time.monotonic()
+        return self._extract_info_impl(url)
+
+    def _extract_info_impl(self, url: str) -> dict[str, Any]:
         _ensure_thread_local_config()
         try:
             import gallery_dl  # noqa: F401
@@ -404,6 +514,7 @@ class GalleryDLExtractor(BaseExtractor):
         items: list[dict[str, Any]] = []
         title = ""
         start_scan = time.time()
+        scan_truncated = False
         last_exc: Optional[Exception] = None
 
         try:
@@ -443,6 +554,7 @@ class GalleryDLExtractor(BaseExtractor):
                         "thumbnail": None,
                     })
                     if len(items) >= 1000 or (time.time() - start_scan) > 15.0:
+                        scan_truncated = True
                         break
                 elif msg_type == MSG_QUEUE:
                     queued_url = msg[1] if len(msg) > 1 else ""
@@ -469,6 +581,7 @@ class GalleryDLExtractor(BaseExtractor):
                             "thumbnail": None,
                         })
                     if len(items) >= 1000 or (time.time() - start_scan) > 15.0:
+                        scan_truncated = True
                         break
         except Exception as exc:
             last_exc = exc
@@ -476,6 +589,16 @@ class GalleryDLExtractor(BaseExtractor):
 
         if len(items) == 0:
             exc_msg = str(last_exc or "")
+            if "simpcity." in (url or "").lower() and (
+                "NotFoundError" in exc_msg
+                or "Requested post could not be found" in exc_msg
+                or "captcha" in exc_msg.lower()
+                or "just a moment" in exc_msg.lower()
+            ):
+                raise ExtractionError(
+                    "SimpCity bot/CAPTCHA doğrulaması istedi veya gönderi bulunamadı. "
+                    "Tarayıcıda simpcity.cr sayfasını açıp doğrulamayı geçtikten sonra güncel cookies.txt dosyasını dışa aktarın."
+                )
             if "AuthRequired" in exc_msg or "logged-in" in exc_msg or "403" in exc_msg:
                 raise ExtractionError(
                     "gallery-dl bu linke erişirken 403 (Giriş/Cookie Gerekli) engeline takıldı: "
@@ -503,7 +626,7 @@ class GalleryDLExtractor(BaseExtractor):
             "duration": None,
             "formats": [{"format_id": "original", "ext": "mixed", "quality": "original", "filesize": 0}],
             "is_playlist": is_playlist,
-            "item_count": len(items),
+            "item_count": 0 if scan_truncated else len(items),
             "playlist_items": items,
         }
         with _GDL_INFO_CACHE_LOCK:
@@ -540,18 +663,9 @@ class GalleryDLExtractor(BaseExtractor):
         dest = Path(output_path).resolve()
         dest.mkdir(parents=True, exist_ok=True)
 
-        # ---- Unique temp directory per task ----
+        # ---- Unique temp directory per task (same filesystem as downloads; avoids /tmp tmpfs quota) ----
         _uid = task_id or uuid.uuid4().hex[:12]
-        try:
-            if os.name == "nt":
-                _appdata_local = Path(
-                    os.environ.get("LOCALAPPDATA", "") or str(Path.home() / "AppData" / "Local")
-                )
-                temp_base = _appdata_local / "Programs" / "SuyliosDownloader" / "TempDownloads"
-            else:
-                temp_base = Path(os.environ.get("TEMP", "/tmp")) / "SuyliosDownloader" / "TempDownloads"
-        except Exception:
-            temp_base = Path(os.environ.get("TEMP", "/tmp")) / "SuyliosDownloader" / "TempDownloads"
+        temp_base = _resolve_temp_base(dest)
         temp_dir = temp_base / _uid
         temp_dir.mkdir(parents=True, exist_ok=True)
 
@@ -722,16 +836,19 @@ class GalleryDLExtractor(BaseExtractor):
             gdl_cfg["extractor"]["simpcity"] = dict(
                 gdl_cfg["extractor"].get("simpcity") or {"directory": []},
                 headers=_headers,
-                retries=5,
+                retries=3,
             )
             # Instagram embed'lerini atla
             _bl = list(gdl_cfg["extractor"].get("blacklist") or [])
             if "instagram" not in _bl:
                 _bl.append("instagram")
             gdl_cfg["extractor"]["blacklist"] = _bl
-            # Daha toleranslı retry
-            gdl_cfg["extractor"]["retries"] = 5
-            gdl_cfg["downloader"]["retries"] = 5
+            # Büyük video CDN'lerinde (fsc*.cdn.cr, turbocdn.st, sweetbonanza.cuckcapital.cr)
+            # 8 sn okuma limiti kesintiye yol açıyordu; 25 sn timeout + 4 retry.
+            gdl_cfg["extractor"]["retries"] = 3
+            gdl_cfg["downloader"]["retries"] = 4
+            gdl_cfg["downloader"]["timeout"] = 25
+            gdl_cfg["downloader"]["http"]["timeout"] = 25
 
         # Blocklist: Use gallery-dl's "blacklist" config to block child extractor domains.
         # "extractor.blacklist" is the correct gallery-dl config key that prevents
@@ -815,9 +932,9 @@ class GalleryDLExtractor(BaseExtractor):
             ):
                 gdl_cfg["extractor"]["cookies-from-browser"] = final_cookie.lower()
 
-        # Proxy
+        # Proxy (manual proxy overrides embedded DoH/DPI local proxy)
         try:
-            proxy_val = app_config.get("proxy", "") or ""  # type: ignore[union-attr]
+            proxy_val = app_config.get_effective_proxy() if hasattr(app_config, "get_effective_proxy") else (app_config.get("proxy", "") or "")
             if proxy_val:
                 gdl_cfg["extractor"]["proxy"] = proxy_val
                 gdl_cfg["downloader"]["proxy"] = proxy_val
@@ -846,6 +963,42 @@ class GalleryDLExtractor(BaseExtractor):
         # ---- File-watcher: move completed files to dest immediately ----
         _watcher_stop = threading.Event()
         _known_in_temp: set = set()
+        dedup_enabled = bool(app_config.get("deduplicate_media", False)) if hasattr(app_config, "get") else False
+        deduplicator = None
+        if dedup_enabled:
+            try:
+                from src.engine.dedup import MediaDeduplicator
+                deduplicator = MediaDeduplicator(dest)
+            except Exception as dedup_init_exc:
+                logger.debug("MediaDeduplicator init failed: %s", dedup_init_exc)
+
+        _IN_PROGRESS_SUFFIXES = (
+            ".part",
+            ".tmp",
+            ".ytdl",
+            ".download",
+            ".downloading",
+            ".suylios-part",
+            ".suylios-tmp",
+        )
+
+        def _is_temp_artifact(fp: Path) -> bool:
+            name_low = fp.name.lower()
+            if name_low.endswith((".suylios-part", ".suylios-part.meta", ".suylios-tmp", ".downloading")):
+                return True
+            if ".suylios-tmp." in name_low:
+                return True
+            return fp.suffix.lower() in _IN_PROGRESS_SUFFIXES
+
+        def _clean_active_name(name: str) -> str:
+            cleaned = re.sub(
+                r"(?:\.suylios-tmp|\.suylios-part(?:\.meta)?|\.downloading|\.download|\.ytdl|\.part|\.tmp)+$",
+                "",
+                name,
+                flags=re.IGNORECASE,
+            )
+            return cleaned or name
+
         # Speed tracking
         _speed_window: list = []  # list of (timestamp, bytes)
         _speed_lock = threading.Lock()
@@ -873,6 +1026,7 @@ class GalleryDLExtractor(BaseExtractor):
         def _move_new_files() -> None:
             nonlocal downloaded_count, last_file
             total_moved_bytes = 0
+            _move_err_logged: set[str] = set()
             while not _watcher_stop.is_set():
                 try:
                     if temp_dir.exists():
@@ -883,23 +1037,25 @@ class GalleryDLExtractor(BaseExtractor):
                                 continue
                             key = str(f.resolve())
                             # Track files still being written for live speed & progress
-                            if f.suffix.lower() in (".part", ".tmp", ".ytdl", ".download") or key not in _known_in_temp:
+                            if _is_temp_artifact(f) or key not in _known_in_temp:
                                 try:
                                     fsize = f.stat().st_size
-                                    if fsize > 0:
+                                    if fsize > 0 and not f.name.lower().endswith(".suylios-part.meta"):
                                         active_bytes += fsize
                                         if not active_filename:
-                                            active_filename = f.stem if f.suffix.lower() in (".part", ".tmp", ".ytdl", ".download") else f.name
+                                            active_filename = _clean_active_name(f.name) if _is_temp_artifact(f) else f.name
                                 except Exception:
                                     pass
 
                             if key in _known_in_temp:
                                 continue
-                            if f.suffix.lower() in (".part", ".tmp", ".ytdl", ".download"):
+                            if _is_temp_artifact(f):
                                 continue
                             
                             # Skip yt-dlp intermediate dash/format streams (.fdash-xxx.mp4, .f137.mp4) before ffmpeg merges them
                             if re.search(r'\.f(?:dash-)?\w+\.(?:mp4|m4a|webm|mp3|mkv)$', f.name, re.IGNORECASE):
+                                continue
+                            if not f.exists():
                                 continue
                             _known_in_temp.add(key)
                             try:
@@ -908,6 +1064,8 @@ class GalleryDLExtractor(BaseExtractor):
                                     file_size = f.stat().st_size
                                 except Exception:
                                     pass
+                                # Recreate destination directory if it was deleted/moved while downloading
+                                dest.mkdir(parents=True, exist_ok=True)
                                 dst = dest / f.name
                                 if dst.exists():
                                     stem, suffix = f.stem, f.suffix
@@ -916,27 +1074,45 @@ class GalleryDLExtractor(BaseExtractor):
                                         dst = dest / f"{stem}_{ctr}{suffix}"
                                         ctr += 1
                                 shutil.move(str(f), str(dst))
-                                last_file = str(dst)
-                                downloaded_count += 1
-                                if file_size > 0:
-                                    total_moved_bytes += file_size
-                                    with _speed_lock:
-                                        _speed_window.append((time.monotonic(), total_moved_bytes))
-                                logger.debug("Watcher moved: %s -> %s", f.name, dst)
-                                if progress_hook:
+                                _move_err_logged.discard(key)
+                                kept_dst = dst
+                                removed_new = False
+                                if deduplicator is not None:
                                     try:
-                                        progress_hook({
-                                            "status": "finished",
-                                            "filename": str(dst.name),
-                                            "file_size": file_size,
-                                            "item_index": downloaded_count,
-                                            "item_count": known_cnt,
-                                            "speed": _calc_speed(),
-                                        })
-                                    except Exception:
-                                        pass
-                            except Exception as mv_err:
-                                logger.debug("Watcher move failed (retry next tick): %s", mv_err)
+                                        dres = deduplicator.check_and_register(dst)
+                                        kept_dst = dres.kept_path
+                                        removed_new = dres.is_duplicate and dres.removed_path == dst
+                                    except Exception as dedup_exc:
+                                        logger.debug("Dedup check failed for %s: %s", dst, dedup_exc)
+                                if not removed_new:
+                                    last_file = str(kept_dst)
+                                    downloaded_count += 1
+                                    if file_size > 0:
+                                        total_moved_bytes += file_size
+                                        with _speed_lock:
+                                            _speed_window.append((time.monotonic(), total_moved_bytes))
+                                    logger.debug("Watcher moved: %s -> %s", f.name, dst)
+                                    if progress_hook:
+                                        try:
+                                            progress_hook({
+                                                "status": "finished",
+                                                "filename": str(kept_dst.name),
+                                                "file_size": file_size,
+                                                "item_index": downloaded_count,
+                                                "item_count": known_cnt,
+                                                "speed": _calc_speed(),
+                                            })
+                                        except BaseException:
+                                            if cancel_event.is_set() or _watcher_stop.is_set():
+                                                return
+                                else:
+                                    logger.debug("Watcher dropped duplicate: %s (kept %s)", dst.name, kept_dst.name)
+                            except BaseException as mv_err:
+                                if cancel_event.is_set() or _watcher_stop.is_set():
+                                    return
+                                if key not in _move_err_logged:
+                                    _move_err_logged.add(key)
+                                    logger.debug("Watcher move failed (retry next tick): %s", mv_err)
                                 _known_in_temp.discard(key)
 
                         if active_bytes > 0 and progress_hook:
@@ -953,10 +1129,12 @@ class GalleryDLExtractor(BaseExtractor):
                                 if active_filename:
                                     payload["filename"] = active_filename
                                 progress_hook(payload)
-                            except Exception:
-                                pass
-                except Exception:
-                    pass
+                            except BaseException:
+                                if cancel_event.is_set() or _watcher_stop.is_set():
+                                    return
+                except BaseException:
+                    if cancel_event.is_set() or _watcher_stop.is_set():
+                        return
                 _watcher_stop.wait(0.4)
 
         watcher = threading.Thread(
@@ -993,6 +1171,28 @@ class GalleryDLExtractor(BaseExtractor):
             elif isinstance(blocklist_cfg, str):
                 proc_env["SUYLIOS_BLOCKLIST"] = blocklist_cfg
 
+            # Pass Rust segmented transfer config to gallery-dl plugin (suylios_fast_dl.py)
+            try:
+                from src.engine.rust_bridge import locate_rust_engine
+                rust_bin = locate_rust_engine() or ""
+            except Exception:
+                rust_bin = ""
+            try:
+                seg_en, seg_conns, seg_mode = app_config.get_segmented_settings()
+            except Exception:
+                seg_en, seg_conns, seg_mode = (True, 8, "adaptive")
+            proc_env["SUYLIOS_RUST_ENGINE"] = str(rust_bin)
+            proc_env["SUYLIOS_SEGMENTED"] = "1" if seg_en else "0"
+            proc_env["SUYLIOS_SEG_CONNS"] = str(seg_conns)
+            proc_env["SUYLIOS_SEG_MODE"] = str(seg_mode)
+            try:
+                proc_env["SUYLIOS_SPEED_LIMIT"] = str(int(app_config.get("speed_limit", 0) or 0))
+                eff_proxy = app_config.get_effective_proxy() if hasattr(app_config, "get_effective_proxy") else (app_config.get("proxy", "") or "")
+                proc_env["SUYLIOS_PROXY"] = str(eff_proxy or "")
+            except Exception:
+                proc_env["SUYLIOS_SPEED_LIMIT"] = "0"
+                proc_env["SUYLIOS_PROXY"] = ""
+
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -1001,6 +1201,7 @@ class GalleryDLExtractor(BaseExtractor):
                 encoding="utf-8",
                 errors="replace",
                 creationflags=creation_flags,
+                start_new_session=(os.name != "nt"),
                 env=proc_env,
             )
 
@@ -1014,10 +1215,7 @@ class GalleryDLExtractor(BaseExtractor):
             def _cancel_watcher_fn() -> None:
                 while not _proc_done.is_set():
                     if cancel_event.is_set():
-                        try:
-                            proc.terminate()
-                        except Exception:
-                            pass
+                        _terminate_proc(proc, force=False)
                         return
                     _proc_done.wait(0.3)
 
@@ -1026,15 +1224,46 @@ class GalleryDLExtractor(BaseExtractor):
             )
             _cancel_thread.start()
 
+            _ddos_guard_hit = False
+            _disk_quota_hit = False
+            _not_found_hit = False
+            _captcha_hit = False
             try:
                 for line in proc.stdout:
                     line = line.rstrip()
                     if line:
                         logger.debug("gdl[%s]: %s", _uid[:8], line)
-                        if progress_hook and (line.startswith("#") or "downloading " in line.lower()):
+                        low_line = line.lower()
+                        if "ddos-guard challenge" in low_line or "challengeerror" in low_line:
+                            _ddos_guard_hit = True
+                        if "notfounderror" in low_line or "requested post could not be found" in low_line:
+                            _not_found_hit = True
+                        if "/captcha" in low_line or "just a moment" in low_line:
+                            _captcha_hit = True
+                        if (
+                            "errno 122" in low_line
+                            or "disk quota exceeded" in low_line
+                            or "errno 28" in low_line
+                            or "no space left on device" in low_line
+                        ):
+                            _disk_quota_hit = True
+                        if "[suylios-rust]" in line and progress_hook:
+                            try:
+                                rust_detail = line.split("[suylios-rust]", 1)[1].strip()
+                                progress_hook({
+                                    "status": "downloading",
+                                    "status_detail": rust_detail,
+                                    "item_index": downloaded_count + 1 if known_cnt > 1 else downloaded_count,
+                                    "item_count": known_cnt,
+                                    "speed": _calc_speed(),
+                                })
+                            except Exception:
+                                pass
+                        elif progress_hook and (line.startswith("#") or "downloading " in line.lower()):
                             try:
                                 payload = {
                                     "status": "downloading",
+                                    "status_detail": "",
                                     "item_index": downloaded_count + 1 if known_cnt > 1 else downloaded_count,
                                     "item_count": known_cnt,
                                     "speed": _calc_speed(),
@@ -1062,6 +1291,23 @@ class GalleryDLExtractor(BaseExtractor):
             if cancel_event.is_set():
                 raise ExtractionCancelled("gallery-dl download was cancelled")
 
+            if _disk_quota_hit and downloaded_count == 0:
+                raise ExtractionError(
+                    "Disk alanı veya geçici dizin kotası doldu (Errno 122/28). Diskinizde boş yer açın ve tekrar deneyin."
+                )
+
+            if (_not_found_hit or _captcha_hit) and downloaded_count == 0 and "simpcity." in (url or "").lower():
+                raise ExtractionError(
+                    "SimpCity bot/CAPTCHA doğrulaması istedi veya gönderi bulunamadı. "
+                    "Tarayıcıda simpcity.cr sayfasını açıp doğrulamayı geçtikten sonra güncel cookies.txt dosyasını dışa aktarın."
+                )
+
+            if _ddos_guard_hit and downloaded_count == 0 and rc != 0:
+                raise ExtractionError(
+                    "SimpCity DDoS-Guard korumasına takıldı (403 Forbidden). "
+                    "Tarayıcıda simpcity.cr sayfasını açıp güncel cookies.txt dosyasını yeniden dışa aktarın veya VPN kullanın."
+                )
+
         except ExtractionCancelled:
             raise
         except ExtractionError:
@@ -1085,9 +1331,9 @@ class GalleryDLExtractor(BaseExtractor):
                         continue
                     if re.search(r'\.f(?:dash-)?\w+\.(?:mp4|m4a|webm|mp3|mkv)$', f.name, re.IGNORECASE):
                         continue
-                    if f.suffix.lower() in (".part", ".tmp", ".ytdl", ".download"):
+                    if _is_temp_artifact(f):
                         continue
-                    if str(f) in _known_in_temp:
+                    if str(f.resolve()) in _known_in_temp or not f.exists():
                         continue
                     try:
                         file_size = 0
@@ -1095,6 +1341,7 @@ class GalleryDLExtractor(BaseExtractor):
                             file_size = f.stat().st_size
                         except Exception:
                             pass
+                        dest.mkdir(parents=True, exist_ok=True)
                         dst = dest / f.name
                         if dst.exists():
                             stem, suffix = f.stem, f.suffix
@@ -1103,24 +1350,34 @@ class GalleryDLExtractor(BaseExtractor):
                                 dst = dest / f"{stem}_{ctr}{suffix}"
                                 ctr += 1
                         shutil.move(str(f), str(dst))
-                        last_file = str(dst)
-                        downloaded_count += 1
-                        if file_size > 0:
-                            with _speed_lock:
-                                _speed_window.append((time.monotonic(), file_size))
-                        logger.debug("Final sweep moved: %s -> %s", f.name, dst)
-                        if progress_hook:
+                        kept_dst = dst
+                        removed_new = False
+                        if deduplicator is not None:
                             try:
-                                progress_hook({
-                                    "status": "finished",
-                                    "filename": str(dst),
-                                    "file_size": file_size,
-                                    "item_index": downloaded_count,
-                                    "item_count": -1,
-                                    "speed": _calc_speed(),
-                                })
-                            except Exception:
-                                pass
+                                dres = deduplicator.check_and_register(dst)
+                                kept_dst = dres.kept_path
+                                removed_new = dres.is_duplicate and dres.removed_path == dst
+                            except Exception as dedup_exc:
+                                logger.debug("Final sweep dedup failed for %s: %s", dst, dedup_exc)
+                        if not removed_new:
+                            last_file = str(kept_dst)
+                            downloaded_count += 1
+                            if file_size > 0:
+                                with _speed_lock:
+                                    _speed_window.append((time.monotonic(), file_size))
+                            logger.debug("Final sweep moved: %s -> %s", f.name, dst)
+                            if progress_hook:
+                                try:
+                                    progress_hook({
+                                        "status": "finished",
+                                        "filename": str(kept_dst),
+                                        "file_size": file_size,
+                                        "item_index": downloaded_count,
+                                        "item_count": -1,
+                                        "speed": _calc_speed(),
+                                    })
+                                except Exception:
+                                    pass
                     except Exception as fsweep_err:
                         logger.debug("Final sweep move failed: %s", fsweep_err)
 

@@ -53,7 +53,17 @@ package-lock.json
 catalog-bundle.json
 wiki-bundle.json
 
-# ── Mimari ve Güncelleme Planları (Yerel / Gizli) ──
-plans/
+# ── Mimari Dokümanlar, Ajan Kuralları ve Planlar (Yerel / Gizli) ──
+# (Herkese açık yapmak isterseniz bu dört satırı silin.)
+docs/
+AGENTS.md
 RELEASE_NOTES.md
+tools/
+
+# ── Araç / Ajan Durum Dizinleri ──
+.serena/
+.impeccable/
+
+# ── Mobil Uygulama (Yerel / Gizli — üst sürümlere kadar GitHub'da paylaşılmaz) ──
+mobile/
 

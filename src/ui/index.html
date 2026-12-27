@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Suylios Downloader</title>
-  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/style.css?v=2.1.0">
   <script>
     (function() {
       var ua = navigator.userAgent || '';
@@ -454,6 +454,18 @@
                 <div class="setting-control">
                   <label class="toggle-switch">
                     <input type="checkbox" id="setting-delete-after-archive">
+                    <span class="toggle-slider"></span>
+                  </label>
+                </div>
+              </div>
+              <div class="setting-item">
+                <div class="setting-info">
+                  <span class="setting-label">Aynı Fotoğraf / Videoları İçerikten Tespit Et ve Sil</span>
+                  <span class="setting-desc">İsme bakmadan görsel/video içeriğini karşılaştırarak aynı dosyaları otomatik temizler (ek CPU/disk kullanır; isteğe bağlı)</span>
+                </div>
+                <div class="setting-control">
+                  <label class="toggle-switch">
+                    <input type="checkbox" id="setting-deduplicate-media">
                     <span class="toggle-slider"></span>
                   </label>
                 </div>
@@ -1292,6 +1304,55 @@
 
               <div class="setting-item">
                 <div class="setting-info">
+                  <span class="setting-label">Gömülü DNS (DoH) & DPI Aşımı</span>
+                  <span class="setting-desc">Tüm indirmeleri şifreli DNS ve kök yetkisiz TR DPI bölme üzerinden yerel proxy ile yönlendirir</span>
+                </div>
+                <div class="setting-control">
+                  <select id="setting-doh-provider" class="cyber-select">
+                    <option value="disabled">Kapalı (Sistem DNS)</option>
+                    <option value="tr_dpi" data-info="Superonline, Türk Telekom ve TurkNet için kök yetkisiz DPI aşımı + şifreli DoH">TR DPI (Türkiye İSS)</option>
+                    <option value="general_dpi" data-info="Tüm ülkeler için şifreli RFC 8484 DoH + TLS SNI bölme (İSS profili içermez)">Genel DPI (Evrensel)</option>
+                    <option value="cloudflare">Cloudflare (1.1.1.1)</option>
+                    <option value="google">Google DNS (8.8.8.8)</option>
+                    <option value="quad9">Quad9 (9.9.9.9)</option>
+                    <option value="mullvad">Mullvad Adblock</option>
+                    <option value="adguard">AdGuard DNS</option>
+                    <option value="nextdns">NextDNS (Profil ID)</option>
+                    <option value="custom">Özel DoH Sunucusu</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="setting-item" id="setting-dpi-mode-row" style="display: none;">
+                <div class="setting-info">
+                  <span class="setting-label" id="setting-dpi-mode-label">TR DPI Profili</span>
+                  <span class="setting-desc" id="setting-dpi-mode-desc">İSS ağına uygun kök yetkisiz TLS/TCP bölme stratejisini seçin</span>
+                </div>
+                <div class="setting-control">
+                  <select id="setting-dpi-mode" class="cyber-select">
+                    <option value="superonline_oob" data-info="ByeDPI --oob 1 acil bayt; Superonline için önerilen profil">Superonline Alt 3 (OOB)</option>
+                    <option value="superonline_disorder" data-info="Ters paket / TTL=3 (--disorder=3+s); Superonline alternatifi">Superonline Alt 2 (Disorder)</option>
+                    <option value="superonline" data-info="Hızlı 3-bayt SNI bölme + otomatik disorder kurtarma">Superonline Alt 1 (SNI)</option>
+                    <option value="turk_telekom" data-info="--proto=tls --split=1 --disorder=1 --ttl=3">Türk Telekom (ByeDPI)</option>
+                    <option value="dns_redir" data-info="Hızlı TLS bölme — ByeDPI -s 3">TR Varsayılan (TT / TurkNet)</option>
+                    <option value="dns_redir_only" data-info="208.67.222.222:5353 / 77.88.8.8:1253; TCP bölme yok">Yalnızca DNSRedir</option>
+                    <option value="off">Kapalı (TCP Bölme Yok)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="setting-item" id="setting-doh-custom-row" style="display: none;">
+                <div class="setting-info">
+                  <span class="setting-label">NextDNS ID / Özel DoH URL</span>
+                  <span class="setting-desc">NextDNS profil kimliği veya https://.../dns-query adresi</span>
+                </div>
+                <div class="setting-control">
+                  <input type="text" id="setting-doh-custom-url" class="text-input" placeholder="https://dns.example/dns-query">
+                </div>
+              </div>
+
+              <div class="setting-item">
+                <div class="setting-info">
                   <span class="setting-label">Proxy sunucusu</span>
                   <span class="setting-desc">HTTP/SOCKS proxy adresi (isteğe bağlı)</span>
                 </div>
@@ -1363,7 +1424,7 @@
                   </svg>
                 </div>
                 <h1 class="about-title">Suylios Downloader</h1>
-                <span class="about-version" id="about-version-text">Sürüm 2.0.0</span>
+                <span class="about-version" id="about-version-text">Sürüm 2.1.0</span>
                 <p class="about-desc">Hızlı, güvenilir ve modern medya indirici</p>
               </div>
 
@@ -1569,6 +1630,9 @@
           </div>
         </div>
         <div class="card-actions">
+          <button class="card-action-btn btn-enter-password hidden" title="Şifre Gir" style="color:#f59e0b;">
+            <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12.65 10A5.99 5.99 0 0 0 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6a5.99 5.99 0 0 0 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/></svg>
+          </button>
           <button class="card-action-btn btn-preview hidden" title="Önizle" style="color:var(--accent-cyan);">
             <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
           </button>
@@ -1587,6 +1651,28 @@
           <button class="card-action-btn btn-remove" title="Kaldır">
             <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/></svg>
           </button>
+        </div>
+      </div>
+      <!-- Inline Password Overlay (blurs only this card, supports multiple stacked locked links) -->
+      <div class="card-pw-overlay hidden">
+        <div class="card-pw-box">
+          <div class="card-pw-meta">
+            <span class="card-pw-icon">
+              <svg viewBox="0 0 24 24" width="15" height="15"><path fill="currentColor" d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1v2z"/></svg>
+            </span>
+            <span class="card-pw-title"></span>
+            <span class="card-pw-err hidden"></span>
+          </div>
+          <div class="card-pw-form">
+            <div class="card-pw-input-wrap">
+              <input type="password" class="card-pw-input" placeholder="Şifre girin..." autocomplete="off" spellcheck="false">
+              <button type="button" class="card-pw-eye" title="Göster / Gizle">
+                <svg viewBox="0 0 24 24" width="16" height="16"><path fill="currentColor" d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg>
+              </button>
+            </div>
+            <button type="button" class="card-pw-submit">Kilidi Aç</button>
+            <button type="button" class="card-pw-cancel" title="İptal">✕</button>
+          </div>
         </div>
       </div>
       <!-- Reorder buttons - floating on the side -->
@@ -1717,6 +1803,38 @@
       <div class="modal-footer" style="gap: 10px;">
         <button id="btn-confirm-cancel" class="btn-secondary">İptal</button>
         <button id="btn-confirm-ok" class="btn-primary glow-btn" style="background: var(--color-error); border-color: rgba(255,82,82,0.3);">Sıfırla</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Password Prompt Modal (for password-protected URLs like Gofile / Vimeo / etc.) -->
+  <div id="password-modal" class="modal-overlay pw-modal-overlay hidden" style="z-index: 100005;">
+    <div class="modal-content pw-modal-card">
+      <div class="modal-header pw-modal-header">
+        <div class="pw-header-left">
+          <span class="pw-lock-badge">
+            <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M18 8h-1V6c0-2.76-2.24-5-5-5S7 3.24 7 6v2H6c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V10c0-1.1-.9-2-2-2zm-6 9c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2zm3.1-9H8.9V6c0-1.71 1.39-3.1 3.1-3.1s3.1 1.39 3.1 3.1v2z"/></svg>
+          </span>
+          <h3 id="password-modal-title">Şifre Gerekli</h3>
+        </div>
+        <button id="btn-close-password" class="modal-close-btn pw-close-btn" type="button" aria-label="Kapat">✕</button>
+      </div>
+      <div class="modal-body pw-modal-body">
+        <div class="pw-target-box">
+          <div id="password-modal-target" class="pw-target-title"></div>
+          <div id="password-modal-url" class="pw-target-url"></div>
+        </div>
+        <div id="password-modal-error" class="pw-error-banner hidden"></div>
+        <div class="pw-input-wrap">
+          <input id="password-modal-input" type="password" class="pw-input" placeholder="İçerik şifresini girin..." autocomplete="off" spellcheck="false">
+          <button id="btn-toggle-password-vis" type="button" class="pw-toggle-btn" title="Göster / Gizle">
+            <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M12 4.5C7 4.5 2.73 7.61 1 12c1.73 4.39 6 7.5 11 7.5s9.27-3.11 11-7.5c-1.73-4.39-6-7.5-11-7.5zM12 17c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="modal-footer pw-modal-footer">
+        <button id="btn-password-cancel" class="btn-secondary pw-btn-cancel" type="button">İptal</button>
+        <button id="btn-password-submit" class="btn-primary pw-btn-submit" type="button">Kilidi Aç ve İndir</button>
       </div>
     </div>
   </div>
@@ -2096,6 +2214,6 @@
     </div>
   </div>
 
-  <script src="js/app.js?v=2.0.0"></script>
+  <script src="js/app.js?v=2.1.0"></script>
 </body>
 </html>

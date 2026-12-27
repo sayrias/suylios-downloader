@@ -37,15 +37,15 @@ logger = logging.getLogger("suylios.fast_downloader")
 
 _PIECE_MIN_BYTES = 256 * 1024       # 256 KB minimum piece size (IDM granularity)
 _PIECE_MAX_BYTES = 2 * 1024 * 1024  # 2 MB maximum piece size
-_TAIL_STEAL_MIN = 384 * 1024        # 384 KB minimum remaining to split a straggler tail
+_TAIL_STEAL_MIN = 192 * 1024        # 192 KB minimum remaining to split a straggler tail
 _IO_CHUNK_SIZE = 16384              # 16 KB chunk so requests stall/cancel/progress never freeze for 256 KB
-_ADAPTIVE_CHECK_SECS = 3.5
-_ADAPTIVE_SLOW_BPS = 450 * 1024     # < 450 KB/s triggers segmented switch
-_ADAPTIVE_MIN_REMAIN = 1536 * 1024  # 1.5 MB minimum remaining to split
-_ADAPTIVE_DIRECT_MIN = 10 * 1024 * 1024  # >= 10 MB starts segmented directly even in adaptive mode
-_LARGE_DIRECT_MIN = 5 * 1024 * 1024      # >= 5 MB in large-file accelerator mode
-_ALWAYS_DIRECT_MIN = 1024 * 1024         # >= 1 MB in continuous multi-part mode
-_TURBO_MIN_BYTES = 512 * 1024            # >= 512 KB in full-power max-parallel mode
+_ADAPTIVE_CHECK_SECS = 1.8
+_ADAPTIVE_SLOW_BPS = int(2.5 * 1024 * 1024)  # < 2.5 MB/s triggers segmented switch
+_ADAPTIVE_MIN_REMAIN = 1024 * 1024  # 1 MB minimum remaining to split
+_ADAPTIVE_DIRECT_MIN = 3 * 1024 * 1024  # >= 3 MB starts segmented directly even in adaptive mode
+_LARGE_DIRECT_MIN = 2 * 1024 * 1024     # >= 2 MB in large-file accelerator mode
+_ALWAYS_DIRECT_MIN = 512 * 1024         # >= 512 KB in continuous multi-part mode
+_TURBO_MIN_BYTES = 256 * 1024           # >= 256 KB in full-power max-parallel mode
 _STALL_IDLE_SECS = 10.0             # 10 s without data chunk = dead socket
 _STALL_CHECK_SECS = 7.5             # avoid premature kills on shared multi-socket streams
 _STALL_TAIL_CHECK_SECS = 3.5        # faster detection when idle peers wait on final tail
@@ -111,29 +111,31 @@ def compute_smart_workers(
         return max(1, min(ceiling, max_useful_pieces))
 
     if norm_mode == "large":
-        if remain_bytes < _ADAPTIVE_MIN_REMAIN:
+        if remain_bytes < _LARGE_DIRECT_MIN:
             return 1
-        if remain_bytes < 5 * mb:
-            cap = 4
-        elif remain_bytes < 12 * mb:
+        if remain_bytes < 3 * mb:
+            cap = 6
+        elif remain_bytes < 8 * mb:
             cap = 8
-        elif remain_bytes < 25 * mb:
+        elif remain_bytes < 20 * mb:
             cap = 12
+        elif remain_bytes < 50 * mb:
+            cap = 16
         else:
             cap = ceiling
     else:
         min_req = _ALWAYS_DIRECT_MIN if norm_mode == "always" else _ADAPTIVE_MIN_REMAIN
         if remain_bytes < min_req:
             return 1
-        if remain_bytes < 3 * mb:
-            cap = 3
-        elif remain_bytes < 10 * mb:
+        if remain_bytes < mb:
             cap = 4
-        elif remain_bytes < 30 * mb:
+        elif remain_bytes < 3 * mb:
             cap = 6
-        elif remain_bytes < 80 * mb:
-            cap = 10
-        elif remain_bytes < 200 * mb:
+        elif remain_bytes < 8 * mb:
+            cap = 8
+        elif remain_bytes < 20 * mb:
+            cap = 12
+        elif remain_bytes < 50 * mb:
             cap = 16
         else:
             cap = ceiling
@@ -796,15 +798,20 @@ def download_file_fast(
         )
 
     def _make_session(_gen: int = 0) -> Any:
+        eff_proxy = config.get_effective_proxy()
         if HAS_CFFI and CffiSession is not None:
             kw: Dict[str, Any] = {"impersonate": "chrome", "verify": False}
             if CurlHttpVersion is not None:
                 kw["http_version"] = CurlHttpVersion.V2TLS
             if CurlOpt is not None:
                 kw["curl_options"] = {CurlOpt.IPRESOLVE: 1}
+            if eff_proxy:
+                kw["proxies"] = {"http": eff_proxy, "https": eff_proxy}
             return CffiSession(**kw)
         s = requests.Session()
         s.verify = False
+        if eff_proxy:
+            s.proxies.update({"http": eff_proxy, "https": eff_proxy})
         return s
 
     extra_payload: Dict[str, Any] = {}
@@ -822,7 +829,7 @@ def download_file_fast(
                     url=url,
                     target_path=target_path,
                     headers=req_headers,
-                    proxy=str(config.get("proxy", "") or ""),
+                    proxy=config.get_effective_proxy(),
                     segmented_download=seg_enabled,
                     segmented_connections=workers,
                     segmented_mode=seg_mode,

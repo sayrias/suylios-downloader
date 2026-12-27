@@ -77,5 +77,13 @@ class ExtractionError(Exception):
     """Raised when extraction or download fails."""
 
 
+class PasswordRequiredError(ExtractionError):
+    """Raised when a URL/folder is password-protected or the given password is wrong."""
+
+    def __init__(self, message: str = "Bu içerik şifre ile korunuyor.", wrong_password: bool = False) -> None:
+        super().__init__(message)
+        self.wrong_password = wrong_password
+
+
 class ExtractionCancelled(Exception):
     """Raised when extraction or download is cancelled by user."""

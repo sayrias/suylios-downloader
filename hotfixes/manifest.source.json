@@ -88,7 +88,16 @@
     "bluesky": { "name": "Bluesky", "folder": "Bluesky", "domains": ["bsky.app"], "engine": "gallery-dl", "is_gallery": true },
     "simpcity": { "name": "SimpCity", "folder": "SimpCity", "domains": ["simpcity.cr", "simpcity.su", "simpcity.to", "simpcity.org"], "engine": "gallery-dl", "is_gallery": true },
     "motherless": { "name": "Motherless", "folder": "Motherless", "domains": ["motherless.xxx", "motherless.com"], "engine": "gallery-dl", "is_gallery": true },
-    "goonbox": { "name": "Goonbox", "folder": "Goonbox", "domains": ["goonbox.cr", "goonbox.cc"], "engine": "gallery-dl", "is_gallery": true }
+    "goonbox": { "name": "Goonbox", "folder": "Goonbox", "domains": ["goonbox.cr", "goonbox.cc"], "engine": "gallery-dl", "is_gallery": true },
+    "cloud_mail_ru": { "name": "Mail.ru Cloud", "folder": "CloudMailRu", "domains": ["cloud.mail.ru"], "engine": "cloud_host", "is_gallery": true },
+    "yandex_disk": { "name": "Yandex Disk", "folder": "YandexDisk", "domains": ["disk.yandex.ru", "disk.yandex.com", "disk.yandex.com.tr", "yadi.sk"], "engine": "cloud_host", "is_gallery": true },
+    "mediafire": { "name": "MediaFire", "folder": "MediaFire", "domains": ["mediafire.com"], "engine": "cloud_host", "is_gallery": true },
+    "dropbox": { "name": "Dropbox", "folder": "Dropbox", "domains": ["dropbox.com", "dl.dropboxusercontent.com"], "engine": "cloud_host", "is_gallery": false },
+    "gdrive": { "name": "Google Drive", "folder": "GoogleDrive", "domains": ["drive.google.com"], "engine": "cloud_host", "is_gallery": false },
+    "buzzheavier": { "name": "BuzzHeavier", "folder": "BuzzHeavier", "domains": ["buzzheavier.com", "bzzhr.co", "fuckingfast.net"], "engine": "cloud_host", "is_gallery": false },
+    "krakenfiles": { "name": "KrakenFiles", "folder": "KrakenFiles", "domains": ["krakenfiles.com"], "engine": "cloud_host", "is_gallery": false },
+    "workupload": { "name": "Workupload", "folder": "Workupload", "domains": ["workupload.com"], "engine": "cloud_host", "is_gallery": false },
+    "catbox": { "name": "Catbox", "folder": "Catbox", "domains": ["files.catbox.moe", "litter.catbox.moe"], "engine": "cloud_host", "is_gallery": false }
   },
 
   "sites": {

@@ -12,6 +12,7 @@ use suylios_core::registry::SiteRegistry;
 use suylios_core::transfer_engine::{TransferControl, TransferEngine, TransferRequest};
 use suylios_core::updater::{parse_semver, verify_ed25519_signature, SmartUpdater};
 use suylios_core::APP_VERSION;
+use suylios_privacy::{DohProvider, LocalDohProxy, NetworkDpiMode};
 
 fn emit_json(val: &Value) {
     if let Ok(line) = serde_json::to_string(val) {
@@ -109,6 +110,101 @@ async fn main() -> Result<()> {
                         "error": e.to_string()
                     }));
                     std::process::exit(1);
+                }
+            }
+        }
+
+        // 2. SiteRegistry URL çözümleme ve birleşik katalog sorgusu
+        "proxy" => {
+            let payload: Value = serde_json::from_str(args.get(2).map(|s| s.as_str()).unwrap_or("{}"))
+                .unwrap_or_else(|_| json!({}));
+            let provider_id = payload
+                .get("provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or("tr_dpi");
+            let dpi_mode_id = payload
+                .get("dpi_mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("superonline_oob");
+            let custom_url = payload
+                .get("custom_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            let provider = DohProvider::from_config(provider_id, custom_url);
+            let dpi_mode = NetworkDpiMode::from_str_id(dpi_mode_id);
+            let proxy = match LocalDohProxy::start(provider.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    emit_json(&json!({ "ok": false, "status": "error", "error": e }));
+                    std::process::exit(1);
+                }
+            };
+            proxy.resolver.set_dpi_mode(dpi_mode);
+
+            let port = proxy.port;
+            let http_proxy = proxy.http_proxy_uri();
+            let socks5_proxy = proxy.socks5h_uri();
+            emit_json(&json!({
+                "ok": true,
+                "status": "ready",
+                "port": port,
+                "http_proxy": http_proxy,
+                "socks5_proxy": socks5_proxy,
+                "provider": provider.as_id(),
+                "dpi_mode": dpi_mode.as_id()
+            }));
+
+            let stdin = io::stdin();
+            for line in stdin.lock().lines().map_while(Result::ok) {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let Ok(msg) = serde_json::from_str::<Value>(t) else {
+                    continue;
+                };
+                let cmd_name = msg.get("cmd").and_then(|v| v.as_str()).unwrap_or("");
+                if cmd_name == "stop" {
+                    emit_json(&json!({ "ok": true, "status": "stopped" }));
+                    break;
+                } else if cmd_name == "reconfigure" {
+                    let new_prov_id = msg
+                        .get("provider")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("tr_dpi");
+                    let new_dpi_id = msg
+                        .get("dpi_mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("superonline_oob");
+                    let new_custom = msg
+                        .get("custom_url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let new_prov = DohProvider::from_config(new_prov_id, new_custom);
+                    let new_dpi = NetworkDpiMode::from_str_id(new_dpi_id);
+                    proxy.resolver.set_provider(new_prov.clone());
+                    proxy.resolver.set_dpi_mode(new_dpi);
+                    proxy.flush_connections();
+                    emit_json(&json!({
+                        "ok": true,
+                        "status": "reconfigured",
+                        "port": port,
+                        "http_proxy": http_proxy,
+                        "socks5_proxy": socks5_proxy,
+                        "provider": new_prov.as_id(),
+                        "dpi_mode": new_dpi.as_id()
+                    }));
+                } else if cmd_name == "status" {
+                    emit_json(&json!({
+                        "ok": true,
+                        "status": "ready",
+                        "port": port,
+                        "http_proxy": http_proxy,
+                        "socks5_proxy": socks5_proxy,
+                        "provider": proxy.resolver.provider().as_id(),
+                        "dpi_mode": proxy.resolver.dpi_mode().as_id()
+                    }));
                 }
             }
         }

@@ -4,14 +4,16 @@ Suylios Downloader - Mega.nz Extractor.
 Downloads single files, folders and collections (albums/sets) from Mega.nz.
 
 Strategy:
-  1. PRIMARY  – megadl CLI  (megatools package; supports ALL URL types including
-                /collection/).  Installed via: sudo dnf install megatools
-  2. FALLBACK – async-mega-py  (Python, works for /file/ and /folder/ only)
+  1. PRIMARY  – megadl CLI  (optional; used if present on PATH or inside bin/)
+  2. FALLBACK – async-mega-py  (bundled pure-Python engine; works standalone on
+                Windows/Linux without Python or external packages)
 
 Supported URL formats:
   * https://mega.nz/file/HANDLE#KEY        – single encrypted file
   * https://mega.nz/folder/HANDLE#KEY      – shared folder
   * https://mega.nz/collection/HANDLE#KEY  – shared album / collection
+  * https://mega.nz/#!HANDLE!KEY           – legacy v1 file URL
+  * https://mega.nz/#F!HANDLE!KEY          – legacy v1 folder URL
 """
 
 from __future__ import annotations
@@ -39,13 +41,13 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 _FILE_PATTERN = re.compile(
-    r"https?://(?:www\.)?mega\.(?:nz|co\.nz)/file/"
-    r"(?P<handle>[A-Za-z0-9_-]+)#(?P<key>[A-Za-z0-9_-]+)",
+    r"https?://(?:www\.)?mega\.(?:nz|co\.nz)/(?:file/"
+    r"(?P<handle>[A-Za-z0-9_-]+)#(?P<key>[A-Za-z0-9_-]+)|#!(?P<v1_handle>[A-Za-z0-9_-]+)!(?P<v1_key>[A-Za-z0-9_-]+))",
     re.IGNORECASE,
 )
 _FOLDER_PATTERN = re.compile(
-    r"https?://(?:www\.)?mega\.(?:nz|co\.nz)/(?:folder|collection)/"
-    r"(?P<handle>[A-Za-z0-9_-]+)(?:#(?P<key>[A-Za-z0-9_-]+))?",
+    r"https?://(?:www\.)?mega\.(?:nz|co\.nz)/(?:(?:folder|collection)/"
+    r"(?P<handle>[A-Za-z0-9_-]+)(?:#(?P<key>[A-Za-z0-9_-]+))?|#F!(?P<v1_handle>[A-Za-z0-9_-]+)!(?P<v1_key>[A-Za-z0-9_-]+))",
     re.IGNORECASE,
 )
 _MEGA_PATTERN = re.compile(
@@ -82,17 +84,49 @@ _UNIT_TO_BYTES = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3}
 # This gives the correct decryption for all nodes regardless of nesting depth.
 
 _MEGA_VAULT_PATCHED = False
+_MEGA_METADATA_SHIMMED = False
+
+
+def _ensure_mega_importable() -> None:
+    """Prevent ``import mega`` from crashing in frozen PyInstaller builds
+    when ``async-mega-py`` .dist-info metadata is absent."""
+    global _MEGA_METADATA_SHIMMED
+    if _MEGA_METADATA_SHIMMED:
+        return
+    try:
+        import importlib.metadata as _md
+
+        _orig_version = _md.version
+
+        def _safe_version(dist_name: str) -> str:
+            try:
+                return _orig_version(dist_name)
+            except _md.PackageNotFoundError:
+                if str(dist_name).lower() == "async-mega-py":
+                    return "3.0.0"
+                raise
+
+        _md.version = _safe_version
+        _MEGA_METADATA_SHIMMED = True
+    except Exception as exc:
+        logger.debug("Could not install importlib.metadata shim for mega: %s", exc)
 
 
 def _ensure_mega_vault_patched() -> None:
-    """Apply the public subfolder decryption fix to mega.vault.MegaVault at runtime."""
+    """Apply the public subfolder decryption fix only on async-mega-py 2.x.
+
+    async-mega-py 3.0.0+ implements ``MegaVault.get_keys`` natively and must
+    not be overwritten with the legacy 2.x patch.
+    """
     global _MEGA_VAULT_PATCHED
+    _ensure_mega_importable()
     if _MEGA_VAULT_PATCHED:
         return
     try:
         import mega.vault as _mv
-        from src.extractors.mega_vault_patched import MegaVault as _PatchedVault
-        _mv.MegaVault.__getitem__ = _PatchedVault.__getitem__
+        if not hasattr(_mv.MegaVault, "get_keys"):
+            from src.extractors.mega_vault_patched import MegaVault as _PatchedVault
+            _mv.MegaVault.__getitem__ = _PatchedVault.__getitem__
         _MEGA_VAULT_PATCHED = True
     except Exception as exc:
         logger.debug("Could not patch mega.vault at runtime: %s", exc)
@@ -134,6 +168,19 @@ def _run_async(coro):
 # ---------------------------------------------------------------------------
 
 def _megadl_path() -> Optional[str]:
+    import sys
+    exe_name = "megadl.exe" if os.name == "nt" else "megadl"
+    candidates = [
+        Path(__file__).resolve().parent.parent.parent / "bin" / exe_name,
+    ]
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            candidates.insert(0, Path(meipass) / "bin" / exe_name)
+        candidates.insert(0, Path(sys.executable).resolve().parent / "bin" / exe_name)
+    for cand in candidates:
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
     return shutil.which("megadl")
 
 
@@ -156,7 +203,7 @@ class MegaExtractor(BaseExtractor):
     def can_handle(url: str) -> bool:
         u = url.lower()
         return bool(_MEGA_PATTERN.match(u)) and (
-            "/file/" in u or "/folder/" in u or "/collection/" in u
+            "/file/" in u or "/folder/" in u or "/collection/" in u or "#!" in u or "#f!" in u
         )
 
     # ------------------------------------------------------------------
@@ -236,6 +283,7 @@ class MegaExtractor(BaseExtractor):
         }
 
     async def _async_extract_info(self, url: str) -> dict[str, Any]:
+        _ensure_mega_vault_patched()
         from mega.client import MegaNzClient
 
         if _FILE_PATTERN.match(url):
@@ -243,6 +291,7 @@ class MegaExtractor(BaseExtractor):
         return await self._async_folder_info(url)
 
     async def _async_file_info(self, url: str) -> dict[str, Any]:
+        _ensure_mega_vault_patched()
         from mega.client import MegaNzClient
         handle, key = MegaNzClient.parse_file_url(url)
         async with MegaNzClient() as m:
@@ -262,7 +311,9 @@ class MegaExtractor(BaseExtractor):
         }
 
     async def _async_folder_info(self, url: str) -> dict[str, Any]:
+        _ensure_mega_vault_patched()
         from mega.client import MegaNzClient
+        url = url.replace("/collection/", "/folder/")
         handle, key, _ = MegaNzClient.parse_folder_url(url)
         async with MegaNzClient() as m:
             await m.login()
@@ -308,7 +359,7 @@ class MegaExtractor(BaseExtractor):
                 if _megadl_path():
                     return self._megadl_download(url, output_path, progress_hook, cancel_event=cancel_event)
                 return _run_async(
-                    self._async_download(url, output_path, progress_hook)
+                    self._async_download(url, output_path, progress_hook, cancel_event=cancel_event)
                 )
             except (ExtractionError, ExtractionCancelled):
                 raise
@@ -473,7 +524,10 @@ class MegaExtractor(BaseExtractor):
         url: str,
         output_path: str,
         progress_hook: Optional[Callable[[dict[str, Any]], None]],
+        cancel_event: Optional[threading.Event] = None,
     ) -> str:
+        import contextlib
+        _ensure_mega_vault_patched()
         from mega.client import MegaNzClient
 
         # async-mega-py only understands /folder/ — rewrite /collection/ if megadl wasn't used
@@ -483,13 +537,82 @@ class MegaExtractor(BaseExtractor):
         out_dir.mkdir(parents=True, exist_ok=True)
 
         if progress_hook:
-            progress_hook({"status": "downloading", "filename": str(out_dir)})
+            progress_hook({"status": "downloading", "status_detail": "", "filename": str(out_dir)})
+
+        @contextlib.contextmanager
+        def _mega_progress_ctx(total_expected: int = 0, label: str = ""):
+            token = None
+            factory_var = None
+            try:
+                from mega import progress as _mp
+                factory_var = getattr(_mp, "_PROGRESS_HOOK_FACTORY", None)
+                if factory_var is None:
+                    yield
+                    return
+
+                state = {
+                    "done": 0,
+                    "total": int(total_expected or 0),
+                    "start": time.monotonic(),
+                    "last_emit": 0.0,
+                    "label": label,
+                }
+
+                def _factory(description: str, total: float, kind: str):
+                    if total and float(total) > 0:
+                        state["total"] = int(total)
+                    if description:
+                        state["label"] = str(description)
+
+                    class _HookCtx:
+                        def __enter__(self_ctx):
+                            def _on_bytes(delta: float) -> None:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise ExtractionCancelled("İndirme iptal edildi.")
+                                state["done"] += max(0, int(delta or 0))
+                                now = time.monotonic()
+                                if progress_hook and (now - state["last_emit"] >= 0.15):
+                                    state["last_emit"] = now
+                                    elapsed = max(now - state["start"], 0.1)
+                                    speed = state["done"] / elapsed
+                                    tot = state["total"]
+                                    eta = int((tot - state["done"]) / speed) if speed > 0 and tot > state["done"] else 0
+                                    progress_hook({
+                                        "status": "downloading",
+                                        "status_detail": "",
+                                        "downloaded_bytes": state["done"],
+                                        "total_bytes": tot,
+                                        "speed": speed,
+                                        "eta": eta,
+                                        "filename": state["label"] or str(out_dir),
+                                    })
+                            return _on_bytes
+
+                        def __exit__(self_ctx, exc_type, exc_val, exc_tb):
+                            return False
+
+                    return _HookCtx()
+
+                token = factory_var.set(_factory)
+                yield
+            except (ExtractionCancelled, ExtractionError):
+                raise
+            except Exception as p_exc:
+                logger.debug("Mega progress hook unavailable: %s", p_exc)
+                yield
+            finally:
+                if factory_var is not None and token is not None:
+                    try:
+                        factory_var.reset(token)
+                    except Exception:
+                        pass
 
         if _FILE_PATTERN.match(url):
             handle, key = MegaNzClient.parse_file_url(url)
             async with MegaNzClient() as m:
                 await m.login()
-                dest = await m.download_public_file(handle, key, out_dir)
+                with _mega_progress_ctx(label=handle):
+                    dest = await m.download_public_file(handle, key, out_dir)
             dest_path = str(dest) if dest else str(out_dir)
         else:
             handle, key, subfolder_id = MegaNzClient.parse_folder_url(url)
@@ -510,9 +633,10 @@ class MegaExtractor(BaseExtractor):
 
                 # download_public_folder ile indir; root_id ile subfolder filtresi uygula
                 try:
-                    results = await m.download_public_folder(
-                        handle, key, dest_folder, root_id=subfolder_id
-                    )
+                    with _mega_progress_ctx(label=str(folder_name)):
+                        results = await m.download_public_folder(
+                            handle, key, dest_folder, root_id=subfolder_id
+                        )
                     # DownloadResults: .success (dict) ve .fails (dict)
                     success_map = getattr(results, "success", {}) or {}
                     fail_map    = getattr(results, "fails",   {}) or {}
@@ -525,18 +649,14 @@ class MegaExtractor(BaseExtractor):
                         for node_id, exc in list(fail_map.items())[:5]:
                             logger.debug("  Başarısız node %s: %s", node_id, exc)
 
-                    # Hiç dosya indirilemediyse — kütüphane bu klasörü desteklemiyor
+                    # Hiç dosya indirilemediyse
                     if not success_map and fail_map:
+                        sample_err = str(next(iter(fail_map.values()), ""))
                         raise ExtractionError(
-                            f"Mega klasör indirmesi tamamen başarısız oldu ({len(fail_map)} dosya).\n\n"
-                            "async-mega-py bu klasörün şifresini çözemiyor (node attribute decrypt hatası).\n"
-                            "Çözüm: megatools paketini kurun:\n"
-                            "  sudo dnf install megatools\n"
-                            "  veya\n"
-                            "  sudo apt install megatools\n"
-                            "Kurulumdan sonra indirme otomatik olarak megatools ile yapılacaktır."
+                            f"Mega klasör indirmesi başarısız oldu ({len(fail_map)} dosya). "
+                            f"{_friendly_error(Exception(sample_err)) if sample_err else 'Klasörün şifresi çözülemedi veya erişim engellendi.'}"
                         )
-                except ExtractionError:
+                except (ExtractionError, ExtractionCancelled):
                     raise
                 except Exception as dl_exc:
                     raise
@@ -544,7 +664,7 @@ class MegaExtractor(BaseExtractor):
             dest_path = str(dest_folder)
 
         if progress_hook:
-            progress_hook({"status": "finished", "filename": dest_path})
+            progress_hook({"status": "finished", "status_detail": "", "filename": dest_path})
 
         return dest_path
 
@@ -570,24 +690,36 @@ def _mega_favicon() -> str:
 
 def _friendly_error(exc: Exception) -> str:
     msg = str(exc)
-    if "ENOENT" in msg or "not found" in msg.lower():
+    low = msg.lower()
+    if "enoent" in low or "not found" in low or "eaccess" in low:
         return (
-            "Bu Mega linki bulunamadı veya süresi dolmuş. "
+            "Bu Mega linki bulunamadı, silinmiş veya süresi dolmuş. "
             "Linkin hâlâ geçerli olduğunu kontrol edin."
         )
+    if "quota" in low or "overquota" in low or "509" in low:
+        return "Mega günlük indirme kotası aşıldı. Bir süre bekleyin veya VPN ile tekrar deneyin."
+    if "decrypt" in low or "mac" in low or "padding" in low:
+        return "Mega dosya şifresi çözülemedi. Linkin eksik veya hatalı kopyalanmadığından emin olun."
     return f"Mega hatası: {msg}"
 
 
 def _install_hint(url: str) -> str:
+    if os.name == "nt":
+        if "/collection/" in url.lower():
+            return (
+                "Bu Mega Collection (albüm) bağlantısı şu anda çözümlenemedi. "
+                "Linkin geçerli olduğunu ve /file/ veya /folder/ bağlantısı olarak erişilebilir olduğunu kontrol edin."
+            )
+        return (
+            "Mega bağlantısı indirilemedi. Linkin geçerliliğini, internet bağlantınızı veya Mega kotasını kontrol edin."
+        )
     if "/collection/" in url.lower():
         return (
-            "Mega Collection (albüm) indirmek için megatools gereklidir.\n"
-            "Tek seferlik kurulum: sudo dnf install megatools\n"
-            "Kurulumdan sonra tekrar deneyin."
+            "Mega Collection (albüm) bağlantısı çözümlenemedi. Linki kontrol edin "
+            "veya Linux'ta ek uyumluluk için megatools paketini kurabilirsiniz (örn. sudo dnf install megatools / sudo apt install megatools)."
         )
     return (
-        "megatools yüklenirse daha iyi Mega desteği alırsınız: "
-        "sudo dnf install megatools"
+        "Mega bağlantısı indirilemedi. Linkin geçerliliğini veya kotayı kontrol edin."
     )
 
 

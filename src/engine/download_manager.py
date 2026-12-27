@@ -22,7 +22,7 @@ import re
 from typing import Any, Callable, Optional
 
 from src.config import config
-from src.extractors.base_extractor import ExtractionCancelled
+from src.extractors.base_extractor import ExtractionCancelled, PasswordRequiredError
 from src.extractors.gallery_ext import kill_all_gallery_dl_procs, kill_procs_for_task, _ACTIVE_PROCS, _ACTIVE_PROCS_LOCK
 
 logger = logging.getLogger(__name__)
@@ -38,6 +38,11 @@ def format_user_error(err: Any) -> str:
     s = str(err)
     if "💡 Çözüm Bilgisi:" in s:
         return s[:600]
+    s_low = s.lower()
+    if any(k in s_low for k in ("disk quota exceeded", "errno 122", "no space left on device", "errno 28", "disk alanı")):
+        return "⚠️ Disk alanı veya geçici dizin kotası doldu. Lütfen diskinizde boş yer açıp tekrar deneyin."
+    if any(k in s_low for k in ("doğrulaması istedi", "ddos-guard korumasına takıldı", "simpcity bot/captcha")):
+        return f"⚠️ {s[:450]}"
     # gallery-dl specific errors
     if "gallery-dl bu linke erişirken 403" in s or "gallery-dl indirme yaparken 403" in s:
         return s[:600]
@@ -109,6 +114,7 @@ class TaskStatus(str, enum.Enum):
     QUEUED = "queued"
     DOWNLOADING = "downloading"
     PAUSED = "paused"
+    PASSWORD_REQUIRED = "password_required"
     CONVERTING = "converting"
     COMPLETED = "completed"
     ERROR = "error"
@@ -148,8 +154,10 @@ class DownloadTask:
     keep_original: bool = False
     compress_archive: bool = False
     compress_format: str = "zip"   # zip | tar | gztar | bztar
+    password_error: str = ""       # shown in password modal if last password was wrong
 
-    # Internal bookkeeping (not serialised to JS).
+    # Internal bookkeeping (not serialised to JS or history).
+    _password: str = field(default="", repr=False, compare=False)
     _cancel_event: threading.Event = field(
         default_factory=threading.Event, repr=False, compare=False,
     )
@@ -185,6 +193,7 @@ class DownloadTask:
             "keep_original": self.keep_original,
             "compress_archive": self.compress_archive,
             "compress_format": self.compress_format,
+            "password_error": self.password_error,
         }
 
 
@@ -204,6 +213,7 @@ def _get_extractor(url: str):
     # Lazy imports so that optional dependencies don't blow up at import
     # time if they are missing.
     from src.extractors.pixeldrain import PixeldrainExtractor
+    from src.extractors.cloud_host_ext import CloudHostExtractor
     from src.extractors.gofile import GofileExtractor
     from src.extractors.bunkr import BunkrExtractor
     from src.extractors.video_host_ext import VideoHostExtractor
@@ -236,6 +246,7 @@ def _get_extractor(url: str):
         GofileExtractor,
         BunkrExtractor,
         PixeldrainExtractor,
+        CloudHostExtractor,
         VideoHostExtractor,
         GalleryDLExtractor,
         CyberdropDLExtractor,
@@ -456,7 +467,7 @@ class DownloadManager:
         with self._lock:
             task = self._tasks.get(task_id)
             if task and task.status in (
-                TaskStatus.QUEUED, TaskStatus.DOWNLOADING, TaskStatus.PAUSED,
+                TaskStatus.QUEUED, TaskStatus.DOWNLOADING, TaskStatus.PAUSED, TaskStatus.PASSWORD_REQUIRED,
             ):
                 task._cancel_event.set()
                 task._pause_event.set()          # unblock if paused
@@ -507,12 +518,34 @@ class DownloadManager:
             task.item_count = 0
             task.status_detail = ""
             task.error_message = ""
+            task.password_error = ""
             task.filename = ""
             task._cancel_event.clear()
             task._pause_event.set()  # ensure unpaused
             task._is_actually_downloading = False
         self._pool.submit(self._run_task, task)
         logger.info("Task %s re-queued for retry.", task_id)
+        return True
+
+    def submit_password(self, task_id: str, password: str) -> bool:
+        """Supply a password for a PASSWORD_REQUIRED task and resume download."""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return False
+            if task.status in (TaskStatus.DOWNLOADING, TaskStatus.CONVERTING):
+                return False
+            task._password = password
+            task.password_error = ""
+            task.error_message = ""
+            task.status = TaskStatus.QUEUED
+            task.status_detail = "Şifre doğrulanıyor..."
+            task._cancel_event.clear()
+            task._pause_event.set()
+            task._is_actually_downloading = False
+            self._slot_cond.notify_all()
+        self._pool.submit(self._run_task, task)
+        logger.info("Task %s password submitted; resuming download.", task_id)
         return True
 
     def get_all_tasks(self) -> list[dict[str, Any]]:
@@ -567,7 +600,7 @@ class DownloadManager:
             extractor._task_quality = task.quality
             extractor._task_url = task.url
             extractor._site_settings = config.get("site_settings", {})
-            extractor._app_proxy = config.get("proxy", "")
+            extractor._app_proxy = config.get_effective_proxy()
             info = extractor.extract_info(task.url)
             if info:
                 t = info.get("title")
@@ -592,8 +625,9 @@ class DownloadManager:
                 extractor = _get_extractor(task.url)
                 extractor._task_quality = task.quality
                 extractor._task_url = task.url
+                extractor._task_password = task._password
                 extractor._site_settings = config.get("site_settings", {})
-                extractor._app_proxy = config.get("proxy", "")
+                extractor._app_proxy = config.get_effective_proxy()
             except Exception as exc:
                 task.status = TaskStatus.ERROR
                 task.error_message = format_user_error(exc)
@@ -616,10 +650,13 @@ class DownloadManager:
                 try:
                     with self._meta_sem:
                         info = extractor.extract_info(task.url)
+                except PasswordRequiredError:
+                    raise
                 except Exception as ext_err:
                     from src.extractors.gofile import GofileExtractor
                     from src.extractors.bunkr import BunkrExtractor
                     from src.extractors.pixeldrain import PixeldrainExtractor
+                    from src.extractors.cloud_host_ext import CloudHostExtractor
                     from src.extractors.video_host_ext import VideoHostExtractor
                     from src.extractors.gallery_ext import GalleryDLExtractor
                     from src.extractors.cyberdrop_ext import CyberdropDLExtractor
@@ -631,7 +668,7 @@ class DownloadManager:
                     if "mega.nz" in url_l or "mega.co.nz" in url_l:
                         raise ext_err
                     elif "gofile.io" not in url_l and "bunkr." not in url_l:
-                        for cls in (GofileExtractor, BunkrExtractor, PixeldrainExtractor, VideoHostExtractor, GalleryDLExtractor, CyberdropDLExtractor, YtdlpExtractor):
+                        for cls in (GofileExtractor, BunkrExtractor, PixeldrainExtractor, CloudHostExtractor, VideoHostExtractor, GalleryDLExtractor, CyberdropDLExtractor, YtdlpExtractor):
                             if cls not in tried_extractors and cls.can_handle(task.url):
                                 fallback_classes.append(cls)
                         if YtdlpExtractor not in tried_extractors and YtdlpExtractor not in fallback_classes:
@@ -648,8 +685,9 @@ class DownloadManager:
                             fb_extractor = fb_cls()
                             fb_extractor._task_quality = task.quality
                             fb_extractor._task_url = task.url
+                            fb_extractor._task_password = task._password
                             fb_extractor._site_settings = config.get("site_settings", {})
-                            fb_extractor._app_proxy = config.get("proxy", "")
+                            fb_extractor._app_proxy = config.get_effective_proxy()
                             info = fb_extractor.extract_info(task.url)
                             # If the original extractor was GalleryDL and hit an auth error,
                             # keep it for download so cookies are applied properly.
@@ -659,6 +697,8 @@ class DownloadManager:
                                 extractor = fb_extractor
                             success = True
                             break
+                        except PasswordRequiredError:
+                            raise
                         except Exception as fb_err:
                             ext_err = fb_err
                             logger.warning("Fallback extractor %s extract_info also failed (%s).", fb_cls.__name__, fb_err)
@@ -679,6 +719,26 @@ class DownloadManager:
                 if meta_item_count and meta_item_count > 1:
                     task.item_count = int(meta_item_count)
                 logger.info("Task %s – metadata OK: %s", task.id, repr(task.title)[:80])
+                if info.get("password_required") and not task._password:
+                    with self._lock:
+                        task.status = TaskStatus.PASSWORD_REQUIRED
+                        task.status_detail = "Şifre bekleniyor..."
+                        task.password_error = ""
+                        task.speed = 0.0
+                        task.eta = 0
+                    logger.info("Task %s – password required; awaiting user input.", task.id)
+                    return
+            except PasswordRequiredError as pw_err:
+                with self._lock:
+                    task.status = TaskStatus.PASSWORD_REQUIRED
+                    task.status_detail = "Şifre bekleniyor..."
+                    task.password_error = str(pw_err) if pw_err.wrong_password else ""
+                    if pw_err.wrong_password:
+                        task._password = ""
+                    task.speed = 0.0
+                    task.eta = 0
+                logger.info("Task %s – password required during metadata (%s).", task.id, pw_err)
+                return
             except Exception as exc:
                 task.status = TaskStatus.ERROR
                 task.error_message = format_user_error(exc)
@@ -797,7 +857,7 @@ class DownloadManager:
                             if not task._pause_event.is_set():
                                 return
                             task.status = TaskStatus.DOWNLOADING
-                            if "status_detail" not in data and task.status_detail in ("Sayfa bilgisi alınıyor...", "Sıra bekleniyor..."):
+                            if "status_detail" not in data and task.status_detail in ("Sayfa bilgisi alınıyor...", "Sıra bekleniyor...", "Bağlantı hazırlanıyor..."):
                                 task.status_detail = ""
                         total = data.get("total_bytes") or data.get("total_bytes_estimate") or 0
                         downloaded = data.get("downloaded_bytes", 0)
@@ -837,6 +897,8 @@ class DownloadManager:
                             with self._lock:
                                 if task._pause_event.is_set() and not task._cancel_event.is_set():
                                     task.status = TaskStatus.DOWNLOADING
+                                    if "status_detail" not in data and task.status_detail in ("Sayfa bilgisi alınıyor...", "Sıra bekleniyor...", "Bağlantı hazırlanıyor..."):
+                                        task.status_detail = ""
                             # Update speed from watcher
                             watcher_speed = data.get("speed") or 0.0
                             if watcher_speed > 0:
@@ -930,10 +992,20 @@ class DownloadManager:
                         subtitle_langs=task.subtitle_langs,
                         keep_original=task.keep_original,
                     )
+                except (PasswordRequiredError, ExtractionCancelled, _CancelledError):
+                    raise
                 except Exception as dl_err:
+                    if task._cancel_event.is_set():
+                        raise ExtractionCancelled("Download cancelled") from dl_err
+                    dl_err_low = str(dl_err).lower()
+                    if any(k in dl_err_low for k in ("disk alanı", "disk quota", "errno 122", "errno 28", "no space left")):
+                        raise dl_err
+                    if any(k in dl_err_low for k in ("captcha", "ddos-guard", "doğrulaması istedi")):
+                        raise dl_err
                     from src.extractors.gofile import GofileExtractor
                     from src.extractors.bunkr import BunkrExtractor
                     from src.extractors.pixeldrain import PixeldrainExtractor
+                    from src.extractors.cloud_host_ext import CloudHostExtractor
                     from src.extractors.video_host_ext import VideoHostExtractor
                     from src.extractors.gallery_ext import GalleryDLExtractor
                     from src.extractors.cyberdrop_ext import CyberdropDLExtractor
@@ -945,7 +1017,7 @@ class DownloadManager:
                     if "mega.nz" in url_l or "mega.co.nz" in url_l:
                         raise dl_err
                     elif "gofile.io" not in url_l and "bunkr." not in url_l:
-                        for cls in (GofileExtractor, BunkrExtractor, PixeldrainExtractor, VideoHostExtractor, GalleryDLExtractor, CyberdropDLExtractor, YtdlpExtractor):
+                        for cls in (GofileExtractor, BunkrExtractor, PixeldrainExtractor, CloudHostExtractor, VideoHostExtractor, GalleryDLExtractor, CyberdropDLExtractor, YtdlpExtractor):
                             if cls not in tried_extractors and cls.can_handle(task.url):
                                 fallback_classes.append(cls)
                         if YtdlpExtractor not in tried_extractors and YtdlpExtractor not in fallback_classes:
@@ -961,8 +1033,9 @@ class DownloadManager:
                             fb_extractor = fb_cls()
                             fb_extractor._task_quality = task.quality
                             fb_extractor._task_url = task.url
+                            fb_extractor._task_password = task._password
                             fb_extractor._site_settings = config.get("site_settings", {})
-                            fb_extractor._app_proxy = config.get("proxy", "")
+                            fb_extractor._app_proxy = config.get_effective_proxy()
                             result_path = fb_extractor.download(
                                 url=task.url,
                                 output_path=dl_dir,
@@ -981,6 +1054,8 @@ class DownloadManager:
                             extractor = fb_extractor
                             success = True
                             break
+                        except PasswordRequiredError:
+                            raise
                         except Exception as fb_err:
                             dl_err = fb_err
                             logger.warning("Fallback extractor %s download also failed (%s).", fb_cls.__name__, fb_err)
@@ -1061,6 +1136,27 @@ class DownloadManager:
                                         os.rename(temp_out, result_path)
                         except Exception as trim_err:
                             logger.error("Trimming failed: %s", trim_err)
+
+                # İsteğe bağlı içerik tabanlı tekrar medya temizleme (GalleryDLExtractor bunu canlı yapar)
+                if config.get("deduplicate_media", False) and extractor.__class__.__name__ != "GalleryDLExtractor":
+                    with self._lock:
+                        task.status_detail = "Benzer içerikler kontrol ediliyor..."
+                    try:
+                        from src.engine.dedup import MediaDeduplicator
+                        dedup_target_dir = Path(result_path) if result_path and os.path.isdir(result_path) else Path(dl_dir)
+                        dedup = MediaDeduplicator(dedup_target_dir)
+                        if result_path and os.path.isfile(result_path):
+                            dres = dedup.check_and_register(Path(result_path))
+                            if dres.is_duplicate and dres.kept_path.exists():
+                                result_path = str(dres.kept_path)
+                        else:
+                            dedup.deduplicate_directory()
+                    except Exception as dedup_err:
+                        logger.warning("Task %s – dedup failed: %s", task.id, dedup_err)
+                    finally:
+                        with self._lock:
+                            if task.status_detail == "Benzer içerikler kontrol ediliyor...":
+                                task.status_detail = ""
 
                 # İndirme tamamlandı demeden önce, klasörün veya dosyanın gerçekten var ve içinin dolu olduğunu kontrol et
                 check_target = result_path or dl_dir
@@ -1258,6 +1354,16 @@ class DownloadManager:
                     config.add_to_history(task.to_dict())
                 except Exception as hist_err:
                     logger.error("Failed to add to history: %s", hist_err)
+            except PasswordRequiredError as pw_err:
+                with self._lock:
+                    task.status = TaskStatus.PASSWORD_REQUIRED
+                    task.status_detail = "Şifre bekleniyor..."
+                    task.password_error = str(pw_err) if pw_err.wrong_password else ""
+                    if pw_err.wrong_password:
+                        task._password = ""
+                    task.speed = 0.0
+                    task.eta = 0
+                logger.info("Task %s – password required during download (%s).", task.id, pw_err)
             except (_CancelledError, ExtractionCancelled, BaseException) as exc:
                 # BaseException catches _GDLCancelledError (subclass of BaseException)
                 # as well as our own _CancelledError

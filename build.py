@@ -142,7 +142,7 @@ def _get_app_version() -> str:
                 return line.split("=")[1].strip().strip('"\'')
     except Exception:
         pass
-    return "2.0.0"
+    return "2.1.0"
 
 APP_NAME      = "Suylios Downloader"
 APP_VERSION   = _get_app_version()
@@ -296,10 +296,29 @@ HIDDEN_IMPORTS_COMMON = [
     "mega.client",
     "mega.api",
     "mega.crypto",
+    "mega.vault",
+    "mega.core",
+    "mega.download",
+    "mega.data_structures",
+    "mega.errors",
+    "mega.filesystem",
+    "mega.progress",
+    "mega.utils",
+    "aiolimiter",
+    "yarl",
+    "multidict",
+    "frozenlist",
+    "propcache",
+    "aiohappyeyeballs",
     "Crypto",
     "Crypto.Cipher",
     "Crypto.Cipher.AES",
     "Crypto.Util",
+    "Crypto.Util.Counter",
+    # Local extractors & modules
+    "src.extractors.cloud_host_ext",
+    "src.engine.dedup",
+    "src.engine.dns_proxy",
 ]
 
 
@@ -553,7 +572,9 @@ def _build_pyinstaller(name: str, onefile: bool, workpath: Path) -> bool:
         "--collect-submodules=cyberdrop_dl",
         "--collect-data=cyberdrop_dl",
         "--collect-all=curl_cffi",
-        "--collect-submodules=mega",
+        "--collect-all=mega",
+        "--copy-metadata=async-mega-py",
+        "--collect-submodules=aiolimiter",
         "--collect-all=Crypto",
     ]
 
@@ -872,17 +893,24 @@ def build_setup():
             wine_spec    = "build"
             _ensure_rust_and_hotfixes(target="windows")
 
-            # Wine Python içinde curl_cffi kurulu değilse otomatik kur
-            chk_curl = subprocess.run(
-                ["wine", str(wine_py), "-c", "import curl_cffi"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            if chk_curl.returncode != 0:
-                print("[INFO] Wine Python'a curl_cffi yükleniyor...")
-                subprocess.run(
-                    ["wine", str(wine_py), "-m", "pip", "install", "--quiet", "curl_cffi"],
-                    cwd=str(PROJECT_ROOT),
+            # Wine Python içinde kritik bağımlılıklar kurulu değilse otomatik kur
+            _wine_deps = [
+                ("curl_cffi", "curl_cffi"),
+                ("mega", "async-mega-py"),
+                ("aiolimiter", "aiolimiter"),
+                ("Crypto", "pycryptodome"),
+            ]
+            for mod_name, pip_name in _wine_deps:
+                chk_mod = subprocess.run(
+                    ["wine", str(wine_py), "-c", f"import {mod_name}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 )
+                if chk_mod.returncode != 0:
+                    print(f"[INFO] Wine Python'a {pip_name} yükleniyor...")
+                    subprocess.run(
+                        ["wine", str(wine_py), "-m", "pip", "install", "--quiet", pip_name],
+                        cwd=str(PROJECT_ROOT),
+                    )
 
             wine_icon    = "..\\src\\ui\\icon.ico"
             wine_json    = "..\\hotfixes\\SUPPORTED_SITES.json"
@@ -915,8 +943,18 @@ def build_setup():
                 "--collect-all=webview",
                 "--collect-all=pythonnet",
                 "--collect-all=curl_cffi",
-                "--collect-submodules=mega",
+                "--collect-all=mega",
+                "--copy-metadata=async-mega-py",
+                "--collect-submodules=aiolimiter",
                 "--collect-all=Crypto",
+                "--hidden-import=aiolimiter",
+                "--hidden-import=yarl",
+                "--hidden-import=mega.vault",
+                "--hidden-import=mega.core",
+                "--hidden-import=mega.download",
+                "--hidden-import=src.extractors.cloud_host_ext",
+                "--hidden-import=src.engine.dedup",
+                "--hidden-import=src.engine.dns_proxy",
                 "--hidden-import=clr",
                 "--hidden-import=webview.platforms.winforms",
                 "--hidden-import=webview.platforms.edgechromium",

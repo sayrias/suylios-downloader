@@ -276,8 +276,10 @@ impl TransferEngine {
             .default_headers(headers)
             .danger_accept_invalid_certs(true)
             .pool_max_idle_per_host(32)
+            .http2_adaptive_window(true)
             .tcp_nodelay(true)
-            .connect_timeout(Duration::from_secs(12));
+            .connect_timeout(Duration::from_secs(12))
+            .read_timeout(Duration::from_secs(20));
 
         if !req.proxy.trim().is_empty() {
             if let Ok(px) = reqwest::Proxy::all(req.proxy.trim()) {
@@ -293,14 +295,14 @@ impl TransferEngine {
             return false;
         }
         match mode.trim().to_lowercase().as_str() {
-            "turbo" => total_size >= 512 * 1024,
-            "always" => total_size >= 1024 * 1024,
-            "large" => total_size >= 5 * 1024 * 1024,
+            "turbo" => total_size >= 256 * 1024,
+            "always" => total_size >= 512 * 1024,
+            "large" => total_size >= 2 * 1024 * 1024,
             _ => {
                 if is_bunkr {
-                    total_size >= 2 * 1024 * 1024
+                    total_size >= 1536 * 1024
                 } else {
-                    total_size >= 10 * 1024 * 1024
+                    total_size >= 3 * 1024 * 1024
                 }
             }
         }
@@ -311,22 +313,25 @@ impl TransferEngine {
         if cap <= 1 || total_size == 0 {
             return 1;
         }
+        let max_useful = ((total_size / (256 * 1024)).max(1)) as usize;
         let m = mode.trim().to_lowercase();
         if m == "turbo" {
-            if total_size < 2 * 1024 * 1024 {
-                return cap.min(4);
-            }
-            return cap;
+            return cap.min(max_useful).max(1);
         }
-        if total_size < 4 * 1024 * 1024 {
-            cap.min(2)
-        } else if total_size < 16 * 1024 * 1024 {
+        let scaled = if total_size < 1024 * 1024 {
             cap.min(4)
-        } else if total_size < 64 * 1024 * 1024 {
+        } else if total_size < 3 * 1024 * 1024 {
             cap.min(6)
+        } else if total_size < 8 * 1024 * 1024 {
+            cap.min(8)
+        } else if total_size < 20 * 1024 * 1024 {
+            cap.min(12)
+        } else if total_size < 50 * 1024 * 1024 {
+            cap.min(16)
         } else {
             cap
-        }
+        };
+        scaled.min(max_useful).max(1)
     }
 
     pub async fn download<F>(
@@ -482,6 +487,9 @@ impl TransferEngine {
         }
 
         if tmp_path.exists() {
+            if target_path.exists() {
+                let _ = fs::remove_file(&target_path);
+            }
             fs::rename(&tmp_path, &target_path)?;
         }
         let _ = fs::remove_file(&part_meta_path);
@@ -631,9 +639,9 @@ impl TransferEngine {
                 // Adaptif modda yavaş akış tespiti -> Parçalı work-stealing motora yükselt!
                 if can_upgrade
                     && *accept_ranges
-                    && *total_size > downloaded + 1536 * 1024
-                    && now.duration_since(started_stream) >= Duration::from_millis(3200)
-                    && spd < 450.0 * 1024.0
+                    && *total_size > downloaded + 1024 * 1024
+                    && now.duration_since(started_stream) >= Duration::from_millis(1800)
+                    && spd < 2.5 * 1024.0 * 1024.0
                 {
                     let mut cp = PartCheckpoint {
                         url: req.url.clone(),
@@ -724,12 +732,13 @@ impl TransferEngine {
         }
 
         // Başlangıç kuyruğunu dengeli parçalara böl
-        let piece_size: u64 = if workers <= 2 && total_size >= 32 * 1024 * 1024 {
-            4 * 1024 * 1024
-        } else {
-            2 * 1024 * 1024
-        };
-        let min_split_bytes: u64 = 384 * 1024;
+        let remaining_total: u64 = gaps
+            .iter()
+            .map(|(s, e)| e.saturating_sub(*s) + 1)
+            .sum();
+        let target_pieces = (workers as u64 * 3).max(4);
+        let piece_size: u64 = (remaining_total / target_pieces).clamp(256 * 1024, 2 * 1024 * 1024);
+        let min_split_bytes: u64 = 192 * 1024;
 
         let mut initial_queue: VecDeque<(u64, u64)> = VecDeque::new();
         for (gs, ge) in gaps {
@@ -752,7 +761,9 @@ impl TransferEngine {
 
         let mut handles = Vec::with_capacity(workers);
         for wid in 0..workers {
-            let client_c = client.clone();
+            // Her worker için ayrı Client (DNS önbelleği paylaşılır) — HTTP/2 tek TCP soketine
+            // sıkışmadan gerçek çoklu TCP bağlantı penceresi açılmasını sağlar.
+            let client_c = self.build_client(req).unwrap_or_else(|_| client.clone());
             let url_c = req.url.clone();
             let file_c = file.clone();
             let queue_c = queue.clone();
@@ -1009,5 +1020,30 @@ impl TransferEngine {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TransferEngine;
+
+    #[test]
+    fn direct_segmented_thresholds() {
+        assert!(!TransferEngine::should_start_direct_segmented("adaptive", 2 * 1024 * 1024, false));
+        assert!(TransferEngine::should_start_direct_segmented("adaptive", 3 * 1024 * 1024, false));
+        assert!(TransferEngine::should_start_direct_segmented("adaptive", 1536 * 1024, true));
+        assert!(TransferEngine::should_start_direct_segmented("large", 2 * 1024 * 1024, false));
+        assert!(TransferEngine::should_start_direct_segmented("always", 512 * 1024, false));
+        assert!(TransferEngine::should_start_direct_segmented("turbo", 256 * 1024, false));
+    }
+
+    #[test]
+    fn smart_workers_scaling() {
+        let mb = 1024 * 1024u64;
+        assert_eq!(TransferEngine::compute_smart_workers(12, 13 * mb, "adaptive"), 12);
+        assert_eq!(TransferEngine::compute_smart_workers(16, 4 * mb, "adaptive"), 8);
+        assert_eq!(TransferEngine::compute_smart_workers(16, 25 * mb, "adaptive"), 16);
+        assert_eq!(TransferEngine::compute_smart_workers(8, 2 * mb, "turbo"), 8);
+        assert_eq!(TransferEngine::compute_smart_workers(12, 512 * 1024, "turbo"), 2);
     }
 }

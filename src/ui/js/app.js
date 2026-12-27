@@ -419,7 +419,7 @@
     if (status && status.ok) {
       if (rustEl) {
         rustEl.textContent = status.rust_engine_active
-          ? (lang === 'en' ? 'High-speed download engine active (v2.0.0)' : 'Hızlı indirme motoru aktif (v2.0.0)')
+          ? (lang === 'en' ? `High-speed download engine active (v${state.appVersion || '2.1.0'})` : `Hızlı indirme motoru aktif (v${state.appVersion || '2.1.0'})`)
           : (lang === 'en' ? 'Standard download engine active' : 'Standart indirme motoru aktif');
       }
       if (rustBadge) {
@@ -1047,6 +1047,117 @@
   let _refreshingDownloads = false;
   let _refreshPending = false;
   let _lastOrderSig = '';
+  // ─── PASSWORD PROMPT MODAL ───
+  const _promptedPasswordSigs = new Set();
+  let _activePasswordTaskId = null;
+  let _passwordModalBound = false;
+
+  function _bindPasswordModalOnce() {
+    if (_passwordModalBound) return;
+    const modal = document.getElementById('password-modal');
+    const input = document.getElementById('password-modal-input');
+    const closeBtn = document.getElementById('btn-close-password');
+    const cancelBtn = document.getElementById('btn-password-cancel');
+    const submitBtn = document.getElementById('btn-password-submit');
+    const toggleBtn = document.getElementById('btn-toggle-password-vis');
+    if (!modal || !input) return;
+    _passwordModalBound = true;
+
+    closeBtn?.addEventListener('click', closePasswordModal);
+    cancelBtn?.addEventListener('click', closePasswordModal);
+    modal.addEventListener('click', (e) => {
+      if (e.target === modal) closePasswordModal();
+    });
+    toggleBtn?.addEventListener('click', () => {
+      input.type = input.type === 'password' ? 'text' : 'password';
+      input.focus();
+    });
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitPasswordModal();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closePasswordModal();
+      }
+    });
+    submitBtn?.addEventListener('click', submitPasswordModal);
+  }
+
+  function openPasswordModal(dl) {
+    if (!dl) return;
+    _bindPasswordModalOnce();
+    const modal = document.getElementById('password-modal');
+    const titleEl = document.getElementById('password-modal-title');
+    const targetEl = document.getElementById('password-modal-target');
+    const urlEl = document.getElementById('password-modal-url');
+    const errEl = document.getElementById('password-modal-error');
+    const input = document.getElementById('password-modal-input');
+    const submitBtn = document.getElementById('btn-password-submit');
+    const cancelBtn = document.getElementById('btn-password-cancel');
+    if (!modal || !input) return;
+
+    const lang = window.CURRENT_LANG || 'tr';
+    _activePasswordTaskId = dl.id;
+    if (titleEl) titleEl.textContent = lang === 'en' ? 'Password Required' : 'Şifre Gerekli';
+    if (targetEl) targetEl.textContent = dl.title || (lang === 'en' ? 'Protected Content' : 'Şifreli İçerik');
+    if (urlEl) urlEl.textContent = truncateUrl(dl.url || '', 80);
+    if (submitBtn) submitBtn.textContent = lang === 'en' ? 'Unlock & Download' : 'Kilidi Aç ve İndir';
+    if (cancelBtn) cancelBtn.textContent = lang === 'en' ? 'Cancel' : 'İptal';
+    input.placeholder = lang === 'en' ? 'Enter content password...' : 'İçerik şifresini girin...';
+    input.type = 'password';
+    input.value = '';
+
+    if (errEl) {
+      if (dl.password_error) {
+        errEl.textContent = dl.password_error;
+        errEl.classList.remove('hidden');
+      } else {
+        errEl.textContent = '';
+        errEl.classList.add('hidden');
+      }
+    }
+
+    modal.classList.remove('hidden');
+    setTimeout(() => input.focus(), 40);
+  }
+
+  function closePasswordModal() {
+    const modal = document.getElementById('password-modal');
+    const input = document.getElementById('password-modal-input');
+    if (modal) modal.classList.add('hidden');
+    if (input) {
+      input.value = '';
+      input.type = 'password';
+    }
+    _activePasswordTaskId = null;
+  }
+
+  async function submitPasswordModal() {
+    const taskId = _activePasswordTaskId;
+    const input = document.getElementById('password-modal-input');
+    const errEl = document.getElementById('password-modal-error');
+    if (!taskId || !input) return;
+    const pw = input.value;
+    const lang = window.CURRENT_LANG || 'tr';
+    if (!pw || !pw.trim()) {
+      if (errEl) {
+        errEl.textContent = lang === 'en' ? 'Please enter a password.' : 'Lütfen bir şifre girin.';
+        errEl.classList.remove('hidden');
+      }
+      input.focus();
+      return;
+    }
+    closePasswordModal();
+    const res = await callApi('submit_download_password', taskId, pw);
+    if (res?.ok) {
+      showToast(lang === 'en' ? 'Verifying password...' : 'Şifre doğrulanıyor...', 'info');
+      await refreshDownloads();
+    } else {
+      showToast(lang === 'en' ? 'Could not submit password.' : 'Şifre gönderilemedi.', 'error');
+    }
+  }
+
   async function refreshDownloads() {
     if (_refreshingDownloads) {
       _refreshPending = true;
@@ -1091,6 +1202,25 @@
             } else {
               createDownloadCard(dl);
               orderChanged = true;
+            }
+
+            if (dl.status === 'password_required') {
+              const pwSig = `${dl.id}|${dl.password_error || ''}`;
+              if (!_promptedPasswordSigs.has(pwSig)) {
+                _promptedPasswordSigs.add(pwSig);
+                // Gently focus the inline card input only if user isn't already typing elsewhere
+                const ae = document.activeElement;
+                const userTyping = ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA');
+                if (!userTyping && state.currentPage === 'main') {
+                  const cardEl = $(`.download-card[data-task-id="${dl.id}"]`);
+                  const pwInput = cardEl?.querySelector('.card-pw-input');
+                  if (pwInput) setTimeout(() => pwInput.focus(), 40);
+                }
+              }
+            } else {
+              for (const sig of Array.from(_promptedPasswordSigs)) {
+                if (sig.startsWith(`${dl.id}|`)) _promptedPasswordSigs.delete(sig);
+              }
             }
           } catch(cardErr) {
             console.error('[Suylios] Card update error:', cardErr);
@@ -1216,6 +1346,7 @@
       dl.filename || '',
       dl.thumbnail || '',
       dl.error_message || dl.error || '',
+      dl.password_error || '',
       dl.scheduled_at || 0,
       window.CURRENT_LANG || 'tr',
     ].join('|');
@@ -1234,6 +1365,8 @@
     }
     const exactMap = {
       'Sayfa bilgisi alınıyor...': 'Fetching page info...',
+      'Şifre bekleniyor...': 'Waiting for password...',
+      'Şifre doğrulanıyor...': 'Verifying password...',
       'Sıra bekleniyor...': 'Waiting in queue...',
       'Bağlantı hazırlanıyor...': 'Preparing connection...',
       'Adres çözülüyor & imzalanıyor...': 'Resolving & signing URL...',
@@ -1244,6 +1377,7 @@
       'Video kırpılıyor...': 'Trimming video...',
       'Video ve ses birleştiriliyor...': 'Merging video & audio...',
       'Dönüştürülüyor...': 'Converting...',
+      'Benzer içerikler kontrol ediliyor...': 'Checking for duplicate media...',
       'İndiriliyor...': 'Downloading...',
     };
     if (exactMap[detail]) return exactMap[detail];
@@ -1336,6 +1470,9 @@
       const finalSize = dl.total_size || dl.downloaded_size || 0;
       pSize = finalSize > 0 ? formatSize(finalSize) : '';
       pEta = completedText;
+    } else if (dl.status === 'password_required') {
+      pSpeed = '';
+      pEta = dl.password_error || (lang === 'en' ? '🔑 Password required' : '🔑 Şifre bekleniyor...');
     } else if (dl.status === 'error') {
       pSpeed = '';
       pEta = dl.error_message || dl.error || (lang === 'en' ? 'Error occurred' : 'Hata oluştu');
@@ -1378,9 +1515,10 @@
       statusInfo = { text: lang === 'en' ? '⏰ SCHEDULED' : '⏰ ZAMANLANDI', class: 'converting' };
     } else {
       const statusMap = {
-        downloading: { text: 'İndiriliyor', class: 'downloading' },
-        paused:      { text: 'Duraklatıldı', class: 'paused' },
-        converting:  { text: 'Dönüştürülüyor', class: 'converting' },
+        downloading:       { text: 'İndiriliyor', class: 'downloading' },
+        paused:            { text: 'Duraklatıldı', class: 'paused' },
+        password_required: { text: lang === 'en' ? 'Password Required' : 'Şifre Gerekli', class: 'password-required' },
+        converting:        { text: 'Dönüştürülüyor', class: 'converting' },
         complete:    { text: completedText, class: 'complete' },
         completed:   { text: completedText, class: 'complete' },
         cancelled:   { text: 'İptal Edildi', class: 'error' },
@@ -1437,7 +1575,15 @@
 
     // Complete: show preview button, hide pause/cancel
     const retryBtn = card.querySelector('.btn-retry');
-    if (dl.status === 'complete' || dl.status === 'completed') {
+    const enterPwBtn = card.querySelector('.btn-enter-password');
+    if (dl.status === 'password_required') {
+      if (enterPwBtn) enterPwBtn.classList.remove('hidden');
+      if (previewBtn) previewBtn.classList.add('hidden');
+      if (retryBtn) retryBtn.classList.add('hidden');
+      if (pauseBtn) pauseBtn.classList.add('hidden');
+      if (cancelBtn) cancelBtn.classList.remove('hidden');
+    } else if (dl.status === 'complete' || dl.status === 'completed') {
+      if (enterPwBtn) enterPwBtn.classList.add('hidden');
       if (progressPercent) progressPercent.textContent = '100%';
       if (progressFill) progressFill.style.width = '100%';
       if (progressGlow) progressGlow.style.width = '100%';
@@ -1446,15 +1592,68 @@
       if (cancelBtn) cancelBtn.classList.add('hidden');
       if (retryBtn) { retryBtn.classList.remove('hidden'); retryBtn.title = 'Yeniden İndir'; }
     } else if (dl.status === 'error' || dl.status === 'cancelled') {
+      if (enterPwBtn) enterPwBtn.classList.add('hidden');
       if (previewBtn) previewBtn.classList.add('hidden');
       if (pauseBtn) pauseBtn.classList.add('hidden');
       if (cancelBtn) cancelBtn.classList.add('hidden');
       if (retryBtn) { retryBtn.classList.remove('hidden'); retryBtn.title = 'Yeniden Dene'; }
     } else {
+      if (enterPwBtn) enterPwBtn.classList.add('hidden');
       if (previewBtn) previewBtn.classList.add('hidden');
       if (retryBtn) retryBtn.classList.add('hidden');
       if (pauseBtn) pauseBtn.classList.remove('hidden');
       if (cancelBtn) cancelBtn.classList.remove('hidden');
+    }
+
+    // Inline per-card password overlay (supports stacked locked links & instant download)
+    const pwOverlay = card.querySelector('.card-pw-overlay');
+    if (pwOverlay) {
+      const pwTitle = pwOverlay.querySelector('.card-pw-title');
+      const pwErr = pwOverlay.querySelector('.card-pw-err');
+      const pwInput = pwOverlay.querySelector('.card-pw-input');
+      const pwSubmit = pwOverlay.querySelector('.card-pw-submit');
+      if (dl.status === 'password_required') {
+        card.classList.add('is-password-locked');
+        card.draggable = false;
+        pwOverlay.classList.remove('hidden');
+        if (pwTitle) {
+          pwTitle.textContent = rawTitle || (lang === 'en' ? 'Password Required' : 'Şifre Gerekli');
+        }
+        if (pwSubmit) {
+          pwSubmit.textContent = lang === 'en' ? 'Unlock' : 'Kilidi Aç';
+        }
+        if (pwInput) {
+          pwInput.placeholder = lang === 'en' ? 'Enter password...' : 'Şifre girin...';
+          // Clear input only when a new wrong-password error arrives
+          const errSig = dl.password_error || '';
+          if (errSig && pwInput.dataset.lastErr !== errSig) {
+            pwInput.dataset.lastErr = errSig;
+            pwInput.value = '';
+            pwInput.focus();
+          } else if (!errSig) {
+            pwInput.dataset.lastErr = '';
+          }
+        }
+        if (pwErr) {
+          if (dl.password_error) {
+            pwErr.textContent = lang === 'en' ? 'Wrong password' : 'Hatalı şifre';
+            pwErr.title = dl.password_error;
+            pwErr.classList.remove('hidden');
+          } else {
+            pwErr.textContent = '';
+            pwErr.classList.add('hidden');
+          }
+        }
+      } else {
+        card.classList.remove('is-password-locked');
+        card.draggable = true;
+        pwOverlay.classList.add('hidden');
+        if (pwInput) {
+          pwInput.value = '';
+          pwInput.type = 'password';
+          pwInput.dataset.lastErr = '';
+        }
+      }
     }
 
     const curEta = card.querySelector('.progress-eta');
@@ -1473,12 +1672,82 @@
   }
 
   function bindCardActions(card, taskId) {
+    const enterPwBtn = card.querySelector('.btn-enter-password');
     const previewBtn = card.querySelector('.btn-preview');
     const retryBtn = card.querySelector('.btn-retry');
     const pauseBtn = card.querySelector('.btn-pause');
     const cancelBtn = card.querySelector('.btn-cancel');
     const folderBtn = card.querySelector('.btn-folder');
     const removeBtn = card.querySelector('.btn-remove');
+
+    enterPwBtn?.addEventListener('click', () => {
+      const pwInput = card.querySelector('.card-pw-input');
+      if (pwInput) {
+        pwInput.focus();
+      } else {
+        const dl = state.downloads.get(taskId);
+        if (dl) openPasswordModal(dl);
+      }
+    });
+
+    // Inline card password overlay actions
+    const pwOverlay = card.querySelector('.card-pw-overlay');
+    const pwInput = pwOverlay?.querySelector('.card-pw-input');
+    const pwEye = pwOverlay?.querySelector('.card-pw-eye');
+    const pwSubmit = pwOverlay?.querySelector('.card-pw-submit');
+    const pwCancel = pwOverlay?.querySelector('.card-pw-cancel');
+    const pwErr = pwOverlay?.querySelector('.card-pw-err');
+
+    const submitInlinePw = async () => {
+      if (!pwInput) return;
+      const pw = pwInput.value;
+      const lang = window.CURRENT_LANG || 'tr';
+      if (!pw || !pw.trim()) {
+        if (pwErr) {
+          pwErr.textContent = lang === 'en' ? 'Enter password' : 'Şifre girin';
+          pwErr.classList.remove('hidden');
+        }
+        pwInput.focus();
+        return;
+      }
+      pwInput.disabled = true;
+      if (pwSubmit) pwSubmit.disabled = true;
+      const res = await callApi('submit_download_password', taskId, pw);
+      pwInput.disabled = false;
+      if (pwSubmit) pwSubmit.disabled = false;
+      if (res?.ok) {
+        pwInput.value = '';
+        // If another locked card is waiting in the queue, move focus to it automatically
+        const nextInput = Array.from(document.querySelectorAll('.download-card.is-password-locked .card-pw-input'))
+          .find(inp => inp !== pwInput);
+        await refreshDownloads();
+        if (nextInput && document.body.contains(nextInput)) {
+          nextInput.focus();
+        }
+      } else {
+        showToast(lang === 'en' ? 'Could not submit password.' : 'Şifre gönderilemedi.', 'error');
+      }
+    };
+
+    pwInput?.addEventListener('mousedown', (e) => e.stopPropagation());
+    pwInput?.addEventListener('dragstart', (e) => e.preventDefault());
+    pwInput?.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitInlinePw();
+      }
+    });
+    pwEye?.addEventListener('click', () => {
+      if (!pwInput) return;
+      pwInput.type = pwInput.type === 'password' ? 'text' : 'password';
+      pwInput.focus();
+    });
+    pwSubmit?.addEventListener('click', submitInlinePw);
+    pwCancel?.addEventListener('click', async () => {
+      await callApi('cancel_download', taskId);
+      showToast('İndirme iptal edildi', 'info');
+      await refreshDownloads();
+    });
 
     previewBtn?.addEventListener('click', () => {
       if (window.openPreviewPlayer) window.openPreviewPlayer(taskId);
@@ -1867,7 +2136,7 @@
     const batchBtnEl = $('#btn-batch'); if (batchBtnEl) batchBtnEl.title = lang === 'en' ? 'Batch Download — Add multiple URLs at once' : "Toplu İndirme — Birden fazla URL'yi tek seferde ekle";
     const schedBtnEl = $('#btn-schedule'); if (schedBtnEl) schedBtnEl.title = lang === 'en' ? 'Scheduled Download — Set download for a specific time' : 'Zamanlanmış İndirme — Belirli bir saate indirme kur';
     const trimClearEl = $('#btn-trim-clear'); if (trimClearEl) trimClearEl.title = lang === 'en' ? 'Clear' : 'Temizle';
-    const verEl = $('#about-version-text'); if (verEl) verEl.textContent = (lang === 'en' ? 'Version ' : 'Sürüm ') + (state.appVersion || '2.0.0');
+    const verEl = $('#about-version-text'); if (verEl) verEl.textContent = (lang === 'en' ? 'Version ' : 'Sürüm ') + (state.appVersion || '2.1.0');
     const chkUpdTxt = $('#btn-manual-check-update-text'); if (chkUpdTxt && !chkUpdTxt.textContent.includes('✓') && !chkUpdTxt.textContent.includes('...')) chkUpdTxt.textContent = lang === 'en' ? 'Check for Updates' : 'Güncellemeleri Kontrol Et';
     const syncRulesBtn = $('#btn-sync-hotfixes'); if (syncRulesBtn) syncRulesBtn.textContent = lang === 'en' ? 'Refresh Rules' : 'Kuralları Yenile';
     const updToolsBtn = $('#btn-update-engines'); if (updToolsBtn && !updToolsBtn.disabled) updToolsBtn.textContent = lang === 'en' ? 'Update Tools' : 'Araçları Güncelle';
@@ -1945,6 +2214,13 @@
       }
     });
 
+    // Refresh DPI Profile Dropdown for current language
+    const _dohProvEl = $('#setting-doh-provider');
+    const _dpiEl = $('#setting-dpi-mode');
+    if (_dohProvEl && _dpiEl && typeof populateDpiProfiles === 'function') {
+      populateDpiProfiles(_dohProvEl.value, _dpiEl.value);
+    }
+
     // Refresh download cards & UI
     if (state && state.downloads) {
       state.downloads.forEach(dl => updateDownloadCard(dl));
@@ -2012,6 +2288,10 @@
     if (settings.delete_after_archive !== undefined) {
       const el = $('#setting-delete-after-archive');
       if (el) el.checked = settings.delete_after_archive;
+    }
+    if (settings.deduplicate_media !== undefined) {
+      const el = $('#setting-deduplicate-media');
+      if (el) el.checked = Boolean(settings.deduplicate_media);
     }
     if (settings.compress_format) {
       const el = $('#setting-compress-format');
@@ -2104,6 +2384,47 @@
       const el = $('#setting-proxy');
       if (el) el.value = settings.proxy;
     }
+    const updateDohRowsVisibility = (providerVal) => {
+      const dpiRow = $('#setting-dpi-mode-row');
+      const customRow = $('#setting-doh-custom-row');
+      const p = String(providerVal || 'disabled').toLowerCase();
+      if (dpiRow) dpiRow.style.display = (p === 'tr_dpi' || p === 'general_dpi') ? 'flex' : 'none';
+      if (customRow) customRow.style.display = (p === 'nextdns' || p === 'custom') ? 'flex' : 'none';
+    };
+    const dohProvEl = $('#setting-doh-provider');
+    if (dohProvEl) {
+      if (settings.doh_provider !== undefined) {
+        dohProvEl.value = settings.doh_provider || 'disabled';
+      }
+      const initialProvider = String(dohProvEl.value || 'disabled').toLowerCase();
+      dohProvEl.dataset.lastProvider = initialProvider;
+      updateDohRowsVisibility(initialProvider);
+      populateDpiProfiles(initialProvider, settings.dpi_mode || $('#setting-dpi-mode')?.value);
+      if (!dohProvEl.dataset.boundDoh) {
+        dohProvEl.dataset.boundDoh = 'true';
+        dohProvEl.addEventListener('change', () => {
+          const nextProv = String(dohProvEl.value || 'disabled').toLowerCase();
+          const prevProv = dohProvEl.dataset.lastProvider || '';
+          dohProvEl.dataset.lastProvider = nextProv;
+          updateDohRowsVisibility(nextProv);
+          if (nextProv === 'tr_dpi' || nextProv === 'general_dpi') {
+            const preferred = nextProv !== prevProv
+              ? (nextProv === 'general_dpi' ? 'dns_redir' : 'superonline_oob')
+              : $('#setting-dpi-mode')?.value;
+            populateDpiProfiles(nextProv, preferred);
+          } else {
+            syncCustomSelects();
+          }
+        });
+      }
+    } else if (settings.dpi_mode) {
+      const el = $('#setting-dpi-mode');
+      if (el) el.value = settings.dpi_mode;
+    }
+    if (settings.doh_custom_url !== undefined) {
+      const el = $('#setting-doh-custom-url');
+      if (el) el.value = settings.doh_custom_url || '';
+    }
     if (settings.ffmpeg_path) {
       const el = $('#setting-ffmpeg-path');
       if (el) el.value = settings.ffmpeg_path;
@@ -2177,6 +2498,7 @@
       download_subtitles: $('#setting-download-subtitles')?.checked ?? false,
       auto_compress: $('#setting-auto-compress')?.checked || false,
       delete_after_archive: $('#setting-delete-after-archive')?.checked || false,
+      deduplicate_media: $('#setting-deduplicate-media')?.checked || false,
       compress_format: $('#setting-compress-format')?.value || 'zip',
       download_path: dom.settingDownloadPath?.value || '',
       subfolders: $('#setting-subfolders')?.checked ?? true,
@@ -2192,6 +2514,9 @@
       segmented_connections: clampedSegConns,
       segmented_mode: $('#setting-segmented-mode')?.value || 'adaptive',
       proxy: $('#setting-proxy')?.value || '',
+      doh_provider: $('#setting-doh-provider')?.value || 'disabled',
+      dpi_mode: $('#setting-dpi-mode')?.value || 'superonline_oob',
+      doh_custom_url: $('#setting-doh-custom-url')?.value || '',
       ffmpeg_path: $('#setting-ffmpeg-path')?.value || '',
       theme: state.settings?.theme || document.body.dataset.theme || 'suylios',
       site_settings: state.settings?.site_settings || {},
@@ -3258,6 +3583,131 @@
     document.querySelectorAll('.has-open-dropdown').forEach(el => el.classList.remove('has-open-dropdown'));
   }
 
+  const TR_DPI_PROFILES = [
+    {
+      value: 'superonline_oob',
+      text: 'Superonline Alt 3 (OOB)',
+      info: 'ByeDPI --oob 1 acil bayt; Superonline için önerilen profil'
+    },
+    {
+      value: 'superonline_disorder',
+      text: 'Superonline Alt 2 (Disorder)',
+      info: 'Ters paket / TTL=3 (--disorder=3+s); Superonline alternatifi'
+    },
+    {
+      value: 'superonline',
+      text: 'Superonline Alt 1 (SNI)',
+      info: 'Hızlı 3-bayt SNI bölme + otomatik disorder kurtarma'
+    },
+    {
+      value: 'turk_telekom',
+      text: 'Türk Telekom (ByeDPI)',
+      info: '--proto=tls --split=1 --disorder=1 --ttl=3'
+    },
+    {
+      value: 'dns_redir',
+      text: 'TR Varsayılan (TT / TurkNet)',
+      info: 'Hızlı TLS bölme — ByeDPI -s 3'
+    },
+    {
+      value: 'dns_redir_only',
+      text: 'Yalnızca DNSRedir',
+      info: '208.67.222.222:5353 / 77.88.8.8:1253; TCP bölme yok'
+    },
+    {
+      value: 'off',
+      text: 'Kapalı (TCP Bölme Yok)',
+      info: ''
+    }
+  ];
+
+  const GENERAL_DPI_PROFILES = [
+    {
+      value: 'dns_redir',
+      text: 'Standart (Hızlı TLS Bölme)',
+      info: 'Evrensel hızlı SNI bölme — ByeDPI -s 3'
+    },
+    {
+      value: 'superonline',
+      text: 'Gelişmiş (SNI + Oto-Disorder)',
+      info: 'Otomatik torst/disorder kurtarmalı hızlı bölme'
+    },
+    {
+      value: 'turk_telekom',
+      text: 'TLS Byte-1 Disorder',
+      info: '--proto=tls --split=1 --disorder=1'
+    },
+    {
+      value: 'superonline_disorder',
+      text: 'Ters Paket (Disorder TTL=3)',
+      info: 'Kök yetkisiz TTL=3 ters paket parçalaması'
+    },
+    {
+      value: 'superonline_oob',
+      text: 'Agresif (OOB Acil Bayt)',
+      info: 'ByeDPI --oob 1; yalnızca sıkı DPI ağlarında önerilir'
+    },
+    {
+      value: 'dns_redir_only',
+      text: 'Yalnızca Şifreli DoH',
+      info: 'TCP bölmeden yalnızca RFC 8484 şifreli DoH'
+    },
+    {
+      value: 'off',
+      text: 'Kapalı (TCP Bölme Yok)',
+      info: ''
+    }
+  ];
+
+  function populateDpiProfiles(providerVal, preferredMode) {
+    const select = document.getElementById('setting-dpi-mode');
+    if (!select) return;
+    const p = String(providerVal || 'tr_dpi').toLowerCase();
+    const isGeneral = p === 'general_dpi';
+    const profiles = isGeneral ? GENERAL_DPI_PROFILES : TR_DPI_PROFILES;
+    const defaultVal = isGeneral ? 'dns_redir' : 'superonline_oob';
+    const lang = window.CURRENT_LANG || 'tr';
+    const tr = (str) => (lang === 'en' ? (TR_TO_EN[str] || str) : str);
+
+    const labelEl = document.getElementById('setting-dpi-mode-label');
+    const descEl = document.getElementById('setting-dpi-mode-desc');
+    if (labelEl) {
+      labelEl.textContent = tr(isGeneral ? 'Genel DPI Profili' : 'TR DPI Profili');
+    }
+    if (descEl) {
+      descEl.textContent = tr(
+        isGeneral
+          ? 'Evrensel ağlar için kök yetkisiz TLS/TCP bölme stratejisini seçin'
+          : 'İSS ağına uygun kök yetkisiz TLS/TCP bölme stratejisini seçin'
+      );
+    }
+
+    const validValues = new Set(profiles.map(item => item.value));
+    const chosen = preferredMode && validValues.has(preferredMode) ? preferredMode : defaultVal;
+
+    select.innerHTML = '';
+    profiles.forEach(item => {
+      const opt = document.createElement('option');
+      opt.value = item.value;
+      opt.textContent = tr(item.text);
+      if (item.info) {
+        opt.dataset.baseInfo = item.info;
+        opt.dataset.info = tr(item.info);
+      }
+      if (item.value === chosen) opt.selected = true;
+      select.appendChild(opt);
+    });
+    select.value = chosen;
+
+    const wrapper = select.parentElement;
+    const existingCustom = wrapper?.querySelector('.cyber-dropdown');
+    if (existingCustom) existingCustom.remove();
+    setupCustomSelects();
+    syncCustomSelects();
+  }
+
+  let _customSelectGlobalBound = false;
+
   function setupCustomSelects() {
     const appContainer = document.getElementById('app-container');
     document.querySelectorAll('.select-wrapper, .setting-control').forEach(wrapper => {
@@ -3360,16 +3810,19 @@
       });
     });
 
-    const fmtSelect = document.getElementById('format-select');
-    fmtSelect?.addEventListener('change', () => updateDynamicQualityOptions(fmtSelect.value));
+    if (!_customSelectGlobalBound) {
+      _customSelectGlobalBound = true;
+      const fmtSelect = document.getElementById('format-select');
+      fmtSelect?.addEventListener('change', () => updateDynamicQualityOptions(fmtSelect.value));
 
-    document.addEventListener('click', () => {
-      document.querySelectorAll('.cyber-info-btn').forEach(b => delete b.dataset.pinned);
-      hideCyberInfoPopover();
-      _clearOpenDropdownClasses();
-    });
+      document.addEventListener('click', () => {
+        document.querySelectorAll('.cyber-info-btn').forEach(b => delete b.dataset.pinned);
+        hideCyberInfoPopover();
+        _clearOpenDropdownClasses();
+      });
 
-    window.addEventListener('scroll', hideCyberInfoPopover, { capture: true, passive: true });
+      window.addEventListener('scroll', hideCyberInfoPopover, { capture: true, passive: true });
+    }
   }
 
   // ─── BOOT ───

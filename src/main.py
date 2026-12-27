@@ -215,7 +215,7 @@ logger = logging.getLogger("suylios")
 # ---------------------------------------------------------------------------
 
 APP_NAME = "Suylios Downloader"
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 APP_GITHUB = "https://github.com/sayrias/suylios-downloader"
 SINGLE_INSTANCE_PORT = 58942
 
@@ -364,6 +364,11 @@ class Bridge:
         success = self._dm.retry_task(task_id)
         return {"ok": success}
 
+    def submit_download_password(self, task_id: str, password: str) -> dict[str, Any]:
+        """Submit password for a password-protected download task and resume it."""
+        success = self._dm.submit_password(task_id, password or "")
+        return {"ok": success}
+
     def reorder_tasks(self, ids: list[str]) -> dict[str, Any]:
         self._dm.reorder_tasks(ids)
         return {"ok": True}
@@ -442,6 +447,15 @@ class Bridge:
         d["segmented_download"] = seg_en
         d["segmented_connections"] = seg_conns
         d["segmented_mode"] = seg_mode
+        d["deduplicate_media"] = bool(d.get("deduplicate_media", False))
+        d["doh_provider"] = str(d.get("doh_provider", "disabled") or "disabled")
+        d["dpi_mode"] = str(d.get("dpi_mode", "superonline_oob") or "superonline_oob")
+        d["doh_custom_url"] = str(d.get("doh_custom_url", "") or "")
+        try:
+            from src.engine.dns_proxy import dns_proxy
+            d["doh_proxy_status"] = dns_proxy.get_status()
+        except Exception:
+            d["doh_proxy_status"] = {"running": False, "port": 0, "http_proxy": ""}
         d["start_minimized"] = d.get("start_minimized", False)
         d["auto_start_windows"] = d.get("auto_start_windows", False)
         d["theme"] = d.get("theme", "basit-beyaz")
@@ -464,6 +478,14 @@ class Bridge:
                     value = config.normalize_segmented_mode(value)
                 elif key == "segmented_download":
                     value = bool(value)
+                elif key == "deduplicate_media":
+                    value = bool(value)
+                elif key == "doh_provider":
+                    value = str(value or "disabled").strip().lower()
+                elif key == "dpi_mode":
+                    value = str(value or "superonline_oob").strip().lower()
+                elif key == "doh_custom_url":
+                    value = str(value or "").strip()
                 mapped_key = key_map.get(key, key)
                 config.set(mapped_key, value)
                 config.set(key, value)
@@ -478,6 +500,16 @@ class Bridge:
                 self._dm.update_max_concurrent(new_conc)
             if "auto_start_windows" in incoming:
                 self._set_windows_autostart(bool(incoming["auto_start_windows"]))
+            if any(k in incoming for k in ("doh_provider", "dpi_mode", "doh_custom_url")):
+                try:
+                    from src.engine.dns_proxy import dns_proxy
+                    dns_proxy.configure(
+                        str(config.get("doh_provider", "disabled") or "disabled"),
+                        str(config.get("dpi_mode", "superonline_oob") or "superonline_oob"),
+                        str(config.get("doh_custom_url", "") or ""),
+                    )
+                except Exception as doh_exc:
+                    logger.warning("Embedded DoH proxy reconfigure failed: %s", doh_exc)
             return {"ok": True, "success": True}
         except Exception as exc:
             logger.error("save_settings failed: %s", exc)
@@ -1704,6 +1736,11 @@ del "%~f0" >nul 2>&1
             return
         self._is_shutdown = True
         try:
+            from src.engine.dns_proxy import dns_proxy
+            dns_proxy.stop()
+        except Exception:
+            pass
+        try:
             proc = getattr(self, "_wl_watch_proc", None)
             if proc is not None:
                 self._wl_watch_active = False
@@ -2121,6 +2158,27 @@ def main() -> None:
         logger.info("Log file: %s", _log_file_path)
 
     bridge = Bridge()
+    try:
+        from src.extractors.gallery_ext import cleanup_stale_temp_dirs
+        threading.Thread(target=cleanup_stale_temp_dirs, daemon=True, name="temp-cleanup").start()
+    except Exception:
+        pass
+    try:
+        doh_prov = str(config.get("doh_provider", "disabled") or "disabled")
+        if doh_prov not in ("disabled", "off", "none", ""):
+            from src.engine.dns_proxy import dns_proxy
+            threading.Thread(
+                target=dns_proxy.configure,
+                args=(
+                    doh_prov,
+                    str(config.get("dpi_mode", "superonline_oob") or "superonline_oob"),
+                    str(config.get("doh_custom_url", "") or ""),
+                ),
+                daemon=True,
+                name="dns-proxy-init",
+            ).start()
+    except Exception:
+        pass
     ui_path = _resolve_ui_path()
     logger.info("UI path: %s", ui_path)
 
@@ -2220,6 +2278,18 @@ def main() -> None:
     storage_dir = config.get_data_dir() / "webview"
     try:
         storage_dir.mkdir(parents=True, exist_ok=True)
+        # Clear stale WebKit / QtWebEngine HTTP disk caches so updated local UI files
+        # (index.html, app.js, style.css) are always loaded fresh; localStorage is kept intact.
+        import shutil as _shutil
+        _cache_dirs = [storage_dir / "cache"]
+        if sys.platform.startswith("linux"):
+            _xdg_cache = Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache"))
+            for _app_key in {Path(sys.argv[0]).name, Path(sys.executable).name, "main.py"}:
+                if _app_key:
+                    _cache_dirs.append(_xdg_cache / _app_key / "QtWebEngine" / "pywebview" / "Cache")
+        for _cd in _cache_dirs:
+            if _cd.exists():
+                _shutil.rmtree(str(_cd), ignore_errors=True)
     except Exception:
         pass
 

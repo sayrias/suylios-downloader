@@ -24,12 +24,15 @@ _DEFAULT_SETTINGS: dict[str, Any] = {
     "max_concurrent": 3,
     "speed_limit": 0,            # 0 = unlimited, otherwise bytes/sec
     "segmented_download": True,  # enable multi-connection HTTP Range download
-    "segmented_connections": 8,  # maximum parallel connections per file (2..32)
+    "segmented_connections": 12,  # maximum parallel connections per file (2..32)
     "segmented_mode": "adaptive",  # adaptive | large (>= 5 MB) | always (>= 1 MB) | turbo (all >= 512 KB, max parts)
     "default_format": "auto",    # auto | mp3 | mp4 | audio
     "default_quality": "best",   # best | 1080 | 720 | 480 | 360
     "mp3_bitrate": "320",        # kbps
     "proxy": "",
+    "doh_provider": "disabled",
+    "dpi_mode": "superonline_oob",
+    "doh_custom_url": "",
     "clipboard_monitor": True,
     "clipboard_auto_download": False,
     "create_subfolders": True,
@@ -42,6 +45,7 @@ _DEFAULT_SETTINGS: dict[str, Any] = {
     "download_subtitles": False,
     "auto_compress": False,
     "compress_format": "zip",
+    "deduplicate_media": False,
     "theme": "basit-beyaz",
     "site_settings": {
         "youtube": {"folder": "YouTube", "quality": "best", "cookies": ""},
@@ -81,6 +85,15 @@ _DEFAULT_SETTINGS: dict[str, Any] = {
         "simpcity": {"folder": "SimpCity", "quality": "best", "cookies": ""},
         "motherless": {"folder": "Motherless", "quality": "best", "cookies": ""},
         "goonbox": {"folder": "Goonbox", "quality": "best", "cookies": ""},
+        "cloud_mail_ru": {"folder": "CloudMailRu", "quality": "best", "cookies": ""},
+        "yandex_disk": {"folder": "YandexDisk", "quality": "best", "cookies": ""},
+        "mediafire": {"folder": "MediaFire", "quality": "best", "cookies": ""},
+        "dropbox": {"folder": "Dropbox", "quality": "best", "cookies": ""},
+        "gdrive": {"folder": "GoogleDrive", "quality": "best", "cookies": ""},
+        "buzzheavier": {"folder": "BuzzHeavier", "quality": "best", "cookies": ""},
+        "krakenfiles": {"folder": "KrakenFiles", "quality": "best", "cookies": ""},
+        "workupload": {"folder": "Workupload", "quality": "best", "cookies": ""},
+        "catbox": {"folder": "Catbox", "quality": "best", "cookies": ""},
         "other": {"folder": "Others", "quality": "best", "cookies": ""},
     },
     "blocklist": [
@@ -384,7 +397,7 @@ class Config:
         return dl_dir
 
     @staticmethod
-    def clamp_segmented_connections(value: Any, default: int = 8) -> int:
+    def clamp_segmented_connections(value: Any, default: int = 12) -> int:
         """Clamp configured maximum segmented connections to ``[2, 32]``."""
         try:
             conns = int(value)
@@ -405,9 +418,20 @@ class Config:
     def get_segmented_settings(self) -> tuple[bool, int, str]:
         """Return ``(enabled, max_connections, mode)`` clamped to safe bounds."""
         enabled = bool(self.get("segmented_download", True))
-        conns = self.clamp_segmented_connections(self.get("segmented_connections", 8))
+        conns = self.clamp_segmented_connections(self.get("segmented_connections", 12))
         mode = self.normalize_segmented_mode(self.get("segmented_mode", "adaptive"))
         return enabled, conns, mode
+
+    def get_effective_proxy(self) -> str:
+        """Return manual proxy if configured, otherwise the running embedded DoH/DPI proxy."""
+        manual = str(self.get("proxy", "") or "").strip()
+        if manual:
+            return manual
+        try:
+            from src.engine.dns_proxy import dns_proxy
+            return dns_proxy.get_http_proxy()
+        except Exception:
+            return ""
 
     @staticmethod
     def is_portable() -> bool:

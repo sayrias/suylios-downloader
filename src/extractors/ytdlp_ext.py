@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from src.config import config
-from src.extractors.base_extractor import BaseExtractor, ExtractionError, ExtractionCancelled
+from src.extractors.base_extractor import (
+    BaseExtractor,
+    ExtractionCancelled,
+    ExtractionError,
+    PasswordRequiredError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +117,11 @@ class YtdlpExtractor(BaseExtractor):
                 raw = ydl.extract_info(url, download=False)
                 self._cached_raw_info = raw
         except Exception as exc:
+            err_l = str(exc).lower()
+            if "protected by a password" in err_l or "--video-password" in err_l or "wrong password" in err_l:
+                is_wrong = "wrong password" in err_l or bool(ydl_opts.get("videopassword"))
+                msg = "Girilen şifre hatalı. Lütfen tekrar deneyin." if is_wrong else "Bu içerik şifre ile korunuyor."
+                raise PasswordRequiredError(msg, wrong_password=is_wrong) from exc
             try:
                 logger.warning("yt-dlp specific extractor failed (%s), retrying with allowed_extractors=['generic']...", exc)
                 fallback_opts = dict(ydl_opts)
@@ -280,6 +290,11 @@ class YtdlpExtractor(BaseExtractor):
         except Exception as exc:
             if "DownloadCancelled" in exc.__class__.__name__ or "CancelledError" in exc.__class__.__name__:
                 raise ExtractionCancelled("Download cancelled") from exc
+            err_l = str(exc).lower()
+            if "protected by a password" in err_l or "--video-password" in err_l or "wrong password" in err_l:
+                is_wrong = "wrong password" in err_l or bool(ydl_opts.get("videopassword"))
+                msg = "Girilen şifre hatalı. Lütfen tekrar deneyin." if is_wrong else "Bu içerik şifre ile korunuyor."
+                raise PasswordRequiredError(msg, wrong_password=is_wrong) from exc
             raise ExtractionError(f"yt-dlp download failed: {exc}") from exc
 
         return final_filename[-1] if final_filename else ""
@@ -304,7 +319,10 @@ class YtdlpExtractor(BaseExtractor):
             "noprogress": True,
         }
         from src.config import config
-        proxy_val = getattr(self, "_app_proxy", "") or config.get("proxy", "")
+        task_pw = getattr(self, "_task_password", "") or ""
+        if task_pw:
+            opts["videopassword"] = task_pw
+        proxy_val = getattr(self, "_app_proxy", "") or config.get_effective_proxy()
         if proxy_val:
             opts["proxy"] = proxy_val
         check_url = (url or getattr(self, "_task_url", "")).lower()
@@ -343,7 +361,7 @@ class YtdlpExtractor(BaseExtractor):
             logger.debug("FFmpeg not found – merge/conversion unavailable")
 
         # Proxy
-        proxy = config.get("proxy", "")
+        proxy = config.get_effective_proxy()
         if proxy:
             opts["proxy"] = proxy
 

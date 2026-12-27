@@ -154,7 +154,7 @@ class SiteRegistry:
         with self._lock:
             return dict(self._manifest.get("runtime_patches") or {})
 
-    def resolve_url(self, url: str, app_version: str = "2.0.0") -> Dict[str, Any]:
+    def resolve_url(self, url: str, app_version: str = "2.1.0") -> Dict[str, Any]:
         """Resolve any URL to its platform key, target subfolder, engine, and live rules."""
         url_str = str(url or "").strip()
         url_lower = url_str.lower()

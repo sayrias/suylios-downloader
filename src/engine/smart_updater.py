@@ -82,7 +82,7 @@ class SmartUpdaterManager:
                     versions[pkg] = "0.0.0"
         return versions
 
-    def get_update_center_status(self, app_version: str = "2.0.0") -> Dict[str, Any]:
+    def get_update_center_status(self, app_version: str = "2.1.0") -> Dict[str, Any]:
         """Return immediate local snapshot for the Settings -> Updates UI."""
         manifest = site_registry.manifest
         state_path = self.runtime_dir / "state.json"
@@ -171,7 +171,7 @@ class SmartUpdaterManager:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
-    def check_all_channels(self, app_version: str = "2.0.0", custom_manifest_url: Optional[str] = None) -> Dict[str, Any]:
+    def check_all_channels(self, app_version: str = "2.1.0", custom_manifest_url: Optional[str] = None) -> Dict[str, Any]:
         """Check Channel 1 (App Release) + Channel 2 (Hotfix Feed) + Channel 3 (PyPI Engines)."""
         local_wheels = self.get_installed_engine_versions()
         payload: Dict[str, Any] = {

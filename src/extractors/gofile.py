@@ -18,6 +18,7 @@ Proxy Sırası:
 
 from collections import defaultdict, deque
 import concurrent.futures
+import hashlib
 import json
 import logging
 import os
@@ -33,7 +34,12 @@ from urllib.parse import urlparse
 import requests
 
 from src.config import config
-from src.extractors.base_extractor import BaseExtractor, ExtractionCancelled, ExtractionError
+from src.extractors.base_extractor import (
+    BaseExtractor,
+    ExtractionCancelled,
+    ExtractionError,
+    PasswordRequiredError,
+)
 from src.extractors.fast_downloader import (
     SlidingSpeedTracker,
     _sleep_cancelable,
@@ -169,12 +175,35 @@ class GofileExtractor(BaseExtractor):
     # Public API
     # ------------------------------------------------------------------
 
+    def _password_hash(self, password: str = "") -> str:
+        pw = (password or getattr(self, "_task_password", "") or "").strip()
+        if not pw:
+            return ""
+        return hashlib.sha256(pw.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _check_password_tree(tree: dict[str, Any], had_password: bool) -> Optional[bool]:
+        """Return None if accessible, False if password required, True if wrong password."""
+        pw_status = str(tree.get("passwordStatus") or "")
+        if pw_status == "passwordWrong":
+            return True
+        if pw_status == "passwordRequired" or (tree.get("password") is True and tree.get("canAccess") is False):
+            return had_password
+        return None
+
     def extract_info(self, url: str) -> dict[str, Any]:
         self._init_proxy()
         content_id = self._parse_url(url)
         self._ensure_token()
-        tree = self._fetch_content_tree(content_id)
-        return self._normalise(tree, content_id)
+        pw_hash = self._password_hash()
+        tree = self._fetch_content_tree(content_id, pw_hash=pw_hash)
+        pw_check = self._check_password_tree(tree, had_password=bool(pw_hash))
+        if pw_check is True:
+            raise PasswordRequiredError("Girilen şifre hatalı. Lütfen tekrar deneyin.", wrong_password=True)
+        info = self._normalise(tree, content_id)
+        if pw_check is False:
+            info["password_required"] = True
+        return info
 
     def download(
         self,
@@ -187,7 +216,13 @@ class GofileExtractor(BaseExtractor):
         self._init_proxy()
         content_id = self._parse_url(url)
         self._ensure_token()
-        tree = self._fetch_content_tree(content_id)
+        pw_hash = self._password_hash(kwargs.get("password", ""))
+        tree = self._fetch_content_tree(content_id, pw_hash=pw_hash)
+        pw_check = self._check_password_tree(tree, had_password=bool(pw_hash))
+        if pw_check is True:
+            raise PasswordRequiredError("Girilen şifre hatalı. Lütfen tekrar deneyin.", wrong_password=True)
+        if pw_check is False:
+            raise PasswordRequiredError("Bu Gofile klasörü şifre ile korunuyor.", wrong_password=False)
 
         folder_name = self._safe_filename(tree.get("name", content_id))
         dest = Path(output_path) / folder_name
@@ -561,7 +596,7 @@ class GofileExtractor(BaseExtractor):
             return all_ips
         return []
 
-    def _fetch_via_cffi_with_doh(self, content_id: str) -> Optional[dict[str, Any]]:
+    def _fetch_via_cffi_with_doh(self, content_id: str, pw_hash: str = "") -> Optional[dict[str, Any]]:
         """
         curl_cffi (Chrome TLS taklit) + DoH çözümlenmiş IP üzerinden API çağrısı.
         
@@ -600,7 +635,8 @@ class GofileExtractor(BaseExtractor):
                     ) as s:
                         native_ua = s.headers.get("User-Agent") or _DEFAULT_HEADERS["User-Agent"]
                         wt_token = self._compute_wt(self._token, custom_ua=native_ua)
-                        url = f"{_API_BASE}/contents/{content_id}?wt={wt_token}&cache=true"
+                        pw_q = f"&password={pw_hash}" if pw_hash else ""
+                        url = f"{_API_BASE}/contents/{content_id}?wt={wt_token}&cache=true{pw_q}"
                         headers = self._api_headers(custom_ua=native_ua)
                         cookies = {"wt": wt_token}
                         if self._token:
@@ -617,7 +653,11 @@ class GofileExtractor(BaseExtractor):
                         status = str(data.get("status", ""))
                         if "notFound" in status:
                             raise ExtractionError(f"Gofile içerik bulunamadı veya silinmiş: {content_id}")
-                        if "notPremium" in status or "password" in status:
+                        if "password" in status.lower():
+                            is_wrong = "wrong" in status.lower() or bool(pw_hash)
+                            msg = "Girilen şifre hatalı. Lütfen tekrar deneyin." if is_wrong else "Bu Gofile klasörü şifre ile korunuyor."
+                            raise PasswordRequiredError(msg, wrong_password=is_wrong)
+                        if "notPremium" in status:
                             raise ExtractionError("Bu içerik gizli veya premium üyelik gerektiriyor. Lütfen Gofile hesabınızdan aldığınız API Token'ı (accountToken) Ayarlar > Desteklenen Platformlar > Gofile bölümündeki 'Ayarla' butonundan girin.")
                         if "rateLimit" in status or resp.status_code == 429:
                             raise _RateLimitError(f"Gofile rate-limit (DoH+cffi): {status}")
@@ -861,28 +901,33 @@ class GofileExtractor(BaseExtractor):
     _tree_cache: dict[str, tuple[float, dict[str, Any]]] = {}
     _tree_lock = threading.Lock()
 
-    def _fetch_content_tree(self, content_id: str) -> dict[str, Any]:
+    def _fetch_content_tree(self, content_id: str, pw_hash: str = "") -> dict[str, Any]:
         """Kısa süreli (5 dk) önbellek: metadata + indirme aşaması aynı ağacı tekrar çekmesin."""
+        cache_key = f"{content_id}:{pw_hash}" if pw_hash else content_id
         with GofileExtractor._tree_lock:
-            hit = GofileExtractor._tree_cache.get(content_id)
+            hit = GofileExtractor._tree_cache.get(cache_key)
             if hit and time.monotonic() - hit[0] < _TREE_TTL_SECS:
                 return hit[1]
-        tree = self._fetch_content_tree_uncached(content_id)
-        with GofileExtractor._tree_lock:
-            GofileExtractor._tree_cache[content_id] = (time.monotonic(), tree)
+        tree = self._fetch_content_tree_uncached(content_id, pw_hash=pw_hash)
+        # Şifre kilitli veya erişilemeyen ağaçları önbelleğe alma
+        if tree.get("canAccess") is not False and tree.get("passwordStatus") not in ("passwordRequired", "passwordWrong"):
+            with GofileExtractor._tree_lock:
+                GofileExtractor._tree_cache[cache_key] = (time.monotonic(), tree)
         return tree
 
-    def _fetch_content_tree_uncached(self, content_id: str) -> dict[str, Any]:
+    def _fetch_content_tree_uncached(self, content_id: str, pw_hash: str = "") -> dict[str, Any]:
         """İçerik ağacını çek: DoH bypass → curl_cffi → requests → (rate-limit retry) → HTML scrape."""
         last_exc: Optional[Exception] = None
 
         # Katman 0: DoH + curl_cffi Chrome TLS ile ISP engelini atlatarak bağlan
         # (DNS bloğunu DoH ile, SNI/wt token doğrulamasını Chrome TLS taklitiyle geçer)
         try:
-            tree = self._fetch_via_cffi_with_doh(content_id)
+            tree = self._fetch_via_cffi_with_doh(content_id, pw_hash=pw_hash)
             if tree:
                 logger.info("Gofile içeriği DoH+cffi ile çekildi.")
                 return tree
+        except PasswordRequiredError:
+            raise
         except (_RateLimitError, ExtractionError) as exc:
             if any(x in str(exc).lower() for x in ("premium", "bulunamadı", "şifre")):
                 raise
@@ -895,10 +940,12 @@ class GofileExtractor(BaseExtractor):
         for attempt in range(1, 4):
             # Katman 1: curl_cffi (Cloudflare bypass + proxy)
             try:
-                tree = self._fetch_via_cffi(content_id)
+                tree = self._fetch_via_cffi(content_id, pw_hash=pw_hash)
                 if tree:
                     logger.info("Gofile içeriği curl_cffi ile çekildi (deneme %d).", attempt)
                     return tree
+            except PasswordRequiredError:
+                raise
             except _RateLimitError as e:
                 last_exc = e
                 logger.warning("Gofile rate-limit (cffi), yeni token deneniyor... (%d/3)", attempt)
@@ -917,10 +964,12 @@ class GofileExtractor(BaseExtractor):
 
             # Katman 2: standart requests (proxy ile)
             try:
-                tree = self._fetch_via_requests(content_id)
+                tree = self._fetch_via_requests(content_id, pw_hash=pw_hash)
                 if tree:
                     logger.info("Gofile içeriği requests ile çekildi (deneme %d).", attempt)
                     return tree
+            except PasswordRequiredError:
+                raise
             except _RateLimitError as e:
                 last_exc = e
                 logger.warning("Gofile rate-limit (requests), yeni token deneniyor... (%d/3)", attempt)
@@ -941,10 +990,12 @@ class GofileExtractor(BaseExtractor):
 
         # Katman 3: Node.js üzerinden hibrit (tam tarayıcı simülasyonlu) çekim
         try:
-            tree = self._fetch_via_node(content_id)
+            tree = self._fetch_via_node(content_id, pw_hash=pw_hash)
             if tree:
                 logger.info("Gofile içeriği Node.js hibrit motoru ile çekildi.")
                 return tree
+        except PasswordRequiredError:
+            raise
         except _RateLimitError as exc:
             last_exc = exc
         except ExtractionError as exc:
@@ -981,7 +1032,7 @@ class GofileExtractor(BaseExtractor):
             "• Ayarlar > Proxy alanından aktif bir HTTP/SOCKS5 proxy ile de bağlanabilirsiniz."
         ) from last_exc
 
-    def _fetch_via_cffi(self, content_id: str) -> Optional[dict[str, Any]]:
+    def _fetch_via_cffi(self, content_id: str, pw_hash: str = "") -> Optional[dict[str, Any]]:
         """curl_cffi Chrome taklit + HTTP/3 öncelikli API çağrısı.
         
         HTTP/3 (QUIC) UDP üzerinde çalışır — ISP'nin TCP tabanlı SNI filtrelerini atlatır.
@@ -1019,7 +1070,8 @@ class GofileExtractor(BaseExtractor):
                 with CffiSession(impersonate="chrome", proxies=proxies) as s:
                     native_ua = s.headers.get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
                     wt_token = self._compute_wt(self._token, custom_ua=native_ua)
-                    url = f"{_API_BASE}/contents/{content_id}?wt={wt_token}&cache=true"
+                    pw_q = f"&password={pw_hash}" if pw_hash else ""
+                    url = f"{_API_BASE}/contents/{content_id}?wt={wt_token}&cache=true{pw_q}"
                     headers = self._api_headers(custom_ua=native_ua)
                     cookies = {"wt": wt_token}
                     if self._token:
@@ -1036,7 +1088,11 @@ class GofileExtractor(BaseExtractor):
                     status = str(data.get("status", ""))
                     if "notFound" in status:
                         raise ExtractionError(f"Gofile içerik bulunamadı veya silinmiş: {content_id}")
-                    if "notPremium" in status or "password" in status:
+                    if "password" in status.lower():
+                        is_wrong = "wrong" in status.lower() or bool(pw_hash)
+                        msg = "Girilen şifre hatalı. Lütfen tekrar deneyin." if is_wrong else "Bu Gofile klasörü şifre ile korunuyor."
+                        raise PasswordRequiredError(msg, wrong_password=is_wrong)
+                    if "notPremium" in status:
                         raise ExtractionError("Bu içerik gizli veya premium üyelik gerektiriyor. Lütfen Gofile hesabınızdan aldığınız API Token'ı (accountToken) Ayarlar > Desteklenen Platformlar > Gofile bölümündeki 'Ayarla' butonundan girin.")
                     if "rateLimit" in status or resp.status_code == 429:
                         if "limit exceeded" in resp.text.lower() or "limit exceeded" in status.lower():
@@ -1057,10 +1113,11 @@ class GofileExtractor(BaseExtractor):
         return None
 
 
-    def _fetch_via_requests(self, content_id: str) -> Optional[dict[str, Any]]:
+    def _fetch_via_requests(self, content_id: str, pw_hash: str = "") -> Optional[dict[str, Any]]:
         """Standart requests + proxy ile API çağrısı."""
         wt_token = self._compute_wt(self._token)
-        url = f"{_API_BASE}/contents/{content_id}?wt={wt_token}&cache=true"
+        pw_q = f"&password={pw_hash}" if pw_hash else ""
+        url = f"{_API_BASE}/contents/{content_id}?wt={wt_token}&cache=true{pw_q}"
         headers = self._api_headers()
         cookies = {"wt": wt_token}
         if self._token:
@@ -1072,7 +1129,11 @@ class GofileExtractor(BaseExtractor):
         status = str(data.get("status", ""))
         if "notFound" in status:
             raise ExtractionError(f"Gofile içerik bulunamadı veya silinmiş: {content_id}")
-        if "notPremium" in status or "password" in status:
+        if "password" in status.lower():
+            is_wrong = "wrong" in status.lower() or bool(pw_hash)
+            msg = "Girilen şifre hatalı. Lütfen tekrar deneyin." if is_wrong else "Bu Gofile klasörü şifre ile korunuyor."
+            raise PasswordRequiredError(msg, wrong_password=is_wrong)
+        if "notPremium" in status:
             raise ExtractionError("Bu içerik gizli veya premium üyelik gerektiriyor. Lütfen Gofile hesabınızdan aldığınız API Token'ı (accountToken) Ayarlar > Desteklenen Platformlar > Gofile bölümündeki 'Ayarla' butonundan girin.")
         if "rateLimit" in status or resp.status_code == 429:
             if "limit exceeded" in resp.text.lower() or "limit exceeded" in status.lower():
@@ -1082,7 +1143,7 @@ class GofileExtractor(BaseExtractor):
             raise _RateLimitError(f"Gofile rate-limit: {status}")
         return None
 
-    def _fetch_via_node(self, content_id: str) -> Optional[dict[str, Any]]:
+    def _fetch_via_node(self, content_id: str, pw_hash: str = "") -> Optional[dict[str, Any]]:
         """Node.js ve canlı wt.obf.js üzerinden hibrit (tam tarayıcı simülasyonlu) API çağrısı."""
         import shutil
         import subprocess
@@ -1139,7 +1200,8 @@ function fetchUrl(url, headers = {{}}, timeout = 15000) {{
             'Cookie': `wt=${{wt}}` + (tok ? `; accountToken=${{tok}}` : '')
         }};
         if (tok) headers['Authorization'] = `Bearer ${{tok}}`;
-        const apiRes = await fetchUrl(`https://api.gofile.io/contents/{content_id}?wt=${{wt}}&cache=true`, headers);
+        const pwQ = {json.dumps(f"&password={pw_hash}" if pw_hash else "")};
+        const apiRes = await fetchUrl(`https://api.gofile.io/contents/{content_id}?wt=${{wt}}&cache=true${{pwQ}}`, headers);
         console.log(apiRes.text);
     }} catch (err) {{
         process.exit(1);
@@ -1158,7 +1220,11 @@ function fetchUrl(url, headers = {{}}, timeout = 15000) {{
                 status = str(data.get("status", ""))
                 if "notFound" in status:
                     raise ExtractionError(f"Gofile içerik bulunamadı veya silinmiş: {content_id}")
-                if "notPremium" in status or "password" in status:
+                if "password" in status.lower():
+                    is_wrong = "wrong" in status.lower() or bool(pw_hash)
+                    msg = "Girilen şifre hatalı. Lütfen tekrar deneyin." if is_wrong else "Bu Gofile klasörü şifre ile korunuyor."
+                    raise PasswordRequiredError(msg, wrong_password=is_wrong)
+                if "notPremium" in status:
                     raise ExtractionError("Bu içerik gizli veya premium üyelik gerektiriyor. Lütfen Gofile hesabınızdan aldığınız API Token'ı (accountToken) Ayarlar > Desteklenen Platformlar > Gofile bölümündeki 'Ayarla' butonundan girin.")
                 if "rateLimit" in status or "429" in status:
                     raise _RateLimitError(f"Gofile rate-limit: {status}")

@@ -33,6 +33,8 @@ CDL_SUPPORTED_DOMAINS = {
     "rule34.xyz", "rule34vault", "saint", "scrolller", "simpcity",
     "socialmediagirls", "toonily", "xbunker", "xbunkr", "thothub", "catbox",
     "fileditch", "1fichier", "4chan", "8muses", "saint", "cyberfile.me",
+    "cloud.mail.ru", "disk.yandex", "yadi.sk", "dropbox.com",
+    "drive.google.com", "buzzheavier", "wetransfer", "transfer.it",
 }
 
 
@@ -145,7 +147,7 @@ class CyberdropDLExtractor(BaseExtractor):
             url,
         ]
         from src.config import config
-        proxy_val = getattr(self, "_app_proxy", "") or config.get("proxy", "")
+        proxy_val = getattr(self, "_app_proxy", "") or config.get_effective_proxy()
         if proxy_val:
             base_flags.extend(["--proxy", proxy_val])
         if cdl_bin:
